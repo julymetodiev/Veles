@@ -66,8 +66,9 @@
 //! [Veles]: https://github.com/julymetodiev/Veles
 //! [MCP 2024-11-05]: https://modelcontextprotocol.io/specification/2024-11-05
 
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -75,8 +76,15 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use veles_core::filter;
+use veles_core::lease::{self, ReaderLease};
+use veles_core::lock;
 use veles_core::symbols::Symbol;
 use veles_core::types::SearchMode;
+
+pub mod coordinator;
+#[cfg(feature = "dashboard")]
+mod dashboard;
+mod watch;
 
 // ── JSON-RPC Types ────────────────────────────────────────────────────────
 
@@ -447,19 +455,264 @@ fn tools() -> Vec<Tool> {
 
 // ── MCP Server ───────────────────────────────────────────────────────────
 
+/// Open `url` in the user's default browser, best-effort. Used by the owner
+/// when `--dashboard-open` is set. Spawns the platform opener and returns
+/// immediately; any failure is logged, never fatal.
+#[cfg(feature = "dashboard")]
+pub(crate) fn open_browser(url: &str) {
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    } else {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    match cmd.spawn() {
+        Ok(_) => eprintln!("veles dashboard: opening {url}"),
+        Err(e) => eprintln!("veles dashboard: could not open browser ({e}); visit {url}"),
+    }
+}
+
 pub struct McpServer {
     cache: Arc<veles_core::cache::IndexCache>,
     server_info: Value,
+    /// Canonical local workspace used whenever a tool call omits `repo`.
+    /// It is also loaded after MCP initialization so the dashboard identifies
+    /// the active project before the first search.
+    default_repo: String,
+    include_text_files: bool,
+    /// Dashboard preferences forwarded to coordinators this MCP spawns
+    /// (enabled, preferred port, auto-open). The dashboard is owned by the
+    /// coordinator daemon, never by this reader process.
+    dashboard: (bool, u16, bool),
+    /// Reader leases this process holds, one per repo it reads. Kept alive so
+    /// the owning coordinator knows a reader is present; dropped on shutdown.
+    leases: Mutex<HashMap<String, ReaderLease>>,
+    /// Stable lease id for this reader process (one filename per repo).
+    reader_id: String,
+    /// Additional repositories searched alongside `default_repo` when a tool
+    /// omits `repo`. Loaded from `<default_repo>/.veles/config.toml [related]`.
+    /// Empty by default — an MCP reads only its own workspace unless the user
+    /// explicitly declares related repos.
+    related: Vec<String>,
+    /// Live activity feed; retained for `emit` call sites (best-effort no-op
+    /// now that the dashboard lives in the coordinator).
+    events: tokio::sync::broadcast::Sender<String>,
 }
 
 impl McpServer {
     pub fn new(model: model2vec_rs::model::StaticModel) -> Self {
+        let (events, _) = tokio::sync::broadcast::channel(256);
+        let cache = Arc::new(veles_core::cache::IndexCache::new(model));
         Self {
-            cache: Arc::new(veles_core::cache::IndexCache::new(model)),
+            cache,
             server_info: json!({
                 "name": "veles",
                 "version": env!("CARGO_PKG_VERSION"),
             }),
+            default_repo: ".".to_string(),
+            include_text_files: false,
+            dashboard: (false, 0, false),
+            leases: Mutex::new(HashMap::new()),
+            reader_id: format!("mcp-{}", std::process::id()),
+            related: Vec::new(),
+            events,
+        }
+    }
+
+    /// Set the workspace used by tool calls that omit `repo`, and load its
+    /// `[related]` read-set from `<repo>/.veles/config.toml`.
+    pub fn with_default_repo(mut self, repo: impl Into<String>) -> Self {
+        self.default_repo = repo.into();
+        self.related = load_related_repos(&self.default_repo);
+        if !self.related.is_empty() {
+            eprintln!(
+                "veles: read-set includes {} related repo(s): {}",
+                self.related.len(),
+                self.related.join(", ")
+            );
+        }
+        self
+    }
+
+    pub fn with_include_text_files(mut self, enabled: bool) -> Self {
+        self.include_text_files = enabled;
+        self
+    }
+
+    /// Retained for CLI compatibility. Automatic workspace freshness is
+    /// always enabled when the host supports filesystem watching.
+    pub fn with_watch(self, _enabled: bool) -> Self {
+        self
+    }
+
+    /// Record dashboard preferences to forward to coordinators this MCP
+    /// spawns. The dashboard is served by the coordinator daemon (one per
+    /// repo), not by this reader process — so we only remember the choice.
+    pub fn with_dashboard(mut self, enabled: bool, port: u16, open: bool) -> Self {
+        self.dashboard = (enabled, port, open);
+        self
+    }
+
+    /// Publish a one-line activity event to the dashboard feed (best-effort).
+    fn emit(&self, msg: impl Into<String>) {
+        let _ = self.events.send(msg.into());
+    }
+
+    fn repo_arg<'a>(&'a self, args: &'a Value) -> &'a str {
+        args["repo"].as_str().unwrap_or(&self.default_repo)
+    }
+
+    /// The set of repositories a `repo`-less tool call should cover: an
+    /// explicit `repo` argument wins (single repo); otherwise the workspace
+    /// plus its configured `[related]` repos.
+    fn read_set(&self, args: &Value) -> Vec<String> {
+        if let Some(r) = args.get("repo").and_then(|v| v.as_str()) {
+            return vec![r.to_string()];
+        }
+        let mut set = Vec::with_capacity(1 + self.related.len());
+        set.push(self.default_repo.clone());
+        set.extend(self.related.iter().cloned());
+        set
+    }
+
+    /// Load the committed index for `repo` as a **reader**.
+    ///
+    /// This process never writes: it ensures a coordinator daemon owns the
+    /// repo (spawning a detached one if no writer lock is held), records a
+    /// reader lease so that daemon knows it is needed, then reads the
+    /// committed generation — reloading when it advances. It never indexes,
+    /// watches, or acquires the writer lock itself.
+    async fn load_repo(
+        &self,
+        repo: &str,
+    ) -> Result<Arc<tokio::sync::RwLock<veles_core::VelesIndex>>> {
+        let repo_key = if repo.starts_with("http://") || repo.starts_with("https://") {
+            repo.to_string()
+        } else {
+            std::fs::canonicalize(repo)?.to_string_lossy().into_owned()
+        };
+        // Remote git URLs have no coordinator: clone-and-read in-process.
+        if repo_key.starts_with("http://") || repo_key.starts_with("https://") {
+            return self
+                .cache
+                .get_or_load(&repo_key, self.include_text_files)
+                .await;
+        }
+
+        self.ensure_reader(&repo_key);
+
+        // Wait briefly for the coordinator to publish a first generation.
+        for _ in 0..100 {
+            if veles_core::persist::index_exists(Path::new(&repo_key)) {
+                self.cache.refresh_if_stale(&repo_key);
+                return self
+                    .cache
+                    .get_or_load(&repo_key, self.include_text_files)
+                    .await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("Veles is still preparing the index for {repo}; retry the request shortly")
+    }
+
+    /// Ensure this process is a registered reader of `repo_key`: hold a fresh
+    /// lease, and make sure a coordinator daemon is running for it.
+    fn ensure_reader(&self, repo_key: &str) {
+        let repo_path = Path::new(repo_key);
+        {
+            let mut leases = self.leases.lock().unwrap();
+            match leases.get(repo_key) {
+                Some(lease) => {
+                    let _ = lease.refresh();
+                }
+                None => match ReaderLease::acquire(repo_path, &self.reader_id) {
+                    Ok(lease) => {
+                        leases.insert(repo_key.to_string(), lease);
+                    }
+                    Err(e) => eprintln!("veles: could not create reader lease for {repo_key}: {e}"),
+                },
+            }
+        }
+        // Spawn a coordinator only if none is currently writing. A racing
+        // double-spawn is harmless — both daemons contend on the writer lock
+        // and the loser stands down.
+        if !lock::is_writer_active(repo_path) {
+            self.spawn_coordinator(repo_key);
+        }
+    }
+
+    /// Spawn a detached `veles coordinator <repo>` subprocess. It outlives this
+    /// MCP process (its own process group) and logs to `<repo>/.veles/coordinator.log`.
+    fn spawn_coordinator(&self, repo_key: &str) {
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("veles: cannot locate veles binary to spawn coordinator: {e}");
+                return;
+            }
+        };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("coordinator").arg(repo_key);
+        if self.include_text_files {
+            cmd.arg("--include-text-files");
+        }
+        // Translate our dashboard preference into the coordinator's flag
+        // vocabulary (dashboard + auto-open are on by default in a
+        // `--features dashboard` coordinator, so we only pass the negations
+        // and an explicit port preference).
+        let (dash, port, open) = self.dashboard;
+        if dash {
+            cmd.arg("--dashboard");
+            if port != 0 {
+                cmd.arg("--dashboard-port").arg(port.to_string());
+            }
+            if !open {
+                cmd.arg("--no-dashboard-open");
+            }
+        } else {
+            cmd.arg("--no-dashboard");
+        }
+        // Detach: own process group, stdin null, logs to a file in .veles.
+        cmd.stdin(std::process::Stdio::null());
+        let log = veles_core::persist::index_dir_for(Path::new(repo_key)).join("coordinator.log");
+        if let Some(dir) = log.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+        {
+            Ok(f) => match f.try_clone() {
+                Ok(err) => {
+                    cmd.stdout(std::process::Stdio::from(f));
+                    cmd.stderr(std::process::Stdio::from(err));
+                }
+                Err(_) => {
+                    cmd.stdout(std::process::Stdio::from(f));
+                    cmd.stderr(std::process::Stdio::null());
+                }
+            },
+            Err(_) => {
+                cmd.stdout(std::process::Stdio::null());
+                cmd.stderr(std::process::Stdio::null());
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        match cmd.spawn() {
+            Ok(_) => eprintln!("veles: spawned coordinator for {repo_key}"),
+            Err(e) => eprintln!("veles: failed to spawn coordinator for {repo_key}: {e}"),
         }
     }
 
@@ -470,7 +723,33 @@ impl McpServer {
     /// perf plan). The previous sync `BufRead.lines()` loop pinned a
     /// worker thread on `read(2)`; with async I/O the worker is free to
     /// run other tasks while we wait for input.
-    pub async fn run(&self) -> Result<()> {
+    pub async fn run(self) -> Result<()> {
+        let server = Arc::new(self);
+        let preload = server.clone();
+        tokio::spawn(async move {
+            if let Err(e) = preload.load_repo(&preload.default_repo).await {
+                eprintln!(
+                    "veles: could not prepare workspace {}: {e}",
+                    preload.default_repo
+                );
+            } else {
+                preload.emit(format!("workspace ready: {}", preload.default_repo));
+            }
+        });
+
+        // Keep our reader leases fresh so the repositories' coordinators know
+        // we are still here and don't idle-exit out from under us.
+        let keeper = server.clone();
+        tokio::spawn(async move {
+            let interval = lease::refresh_interval();
+            loop {
+                tokio::time::sleep(interval).await;
+                let leases = keeper.leases.lock().unwrap();
+                for lease in leases.values() {
+                    let _ = lease.refresh();
+                }
+            }
+        });
         let stdin = tokio::io::stdin();
         let mut reader = BufReader::new(stdin).lines();
         let mut stdout = tokio::io::stdout();
@@ -500,7 +779,9 @@ impl McpServer {
                 }
             };
 
-            let response = self.handle_request(request).await;
+            let Some(response) = server.handle_request(request).await else {
+                continue;
+            };
             let response_str = serde_json::to_string(&response)?;
             stdout.write_all(response_str.as_bytes()).await?;
             stdout.write_all(b"\n").await?;
@@ -510,19 +791,13 @@ impl McpServer {
         Ok(())
     }
 
-    async fn handle_request(&self, request: JsonRpcRequest) -> JsonRpcResponse {
+    async fn handle_request(&self, request: JsonRpcRequest) -> Option<JsonRpcResponse> {
         let id = request.id.clone();
 
         let result = match request.method.as_str() {
             "initialize" => self.handle_initialize(request.params),
             "notifications/initialized" => {
-                // Client confirmed initialization — no response needed for notifications.
-                return JsonRpcResponse {
-                    jsonrpc: "2.0".into(),
-                    id,
-                    result: Some(Value::Null),
-                    error: None,
-                };
+                return None;
             }
             "tools/list" => self.handle_tools_list(),
             "tools/call" => self.handle_tools_call(request.params).await,
@@ -532,7 +807,7 @@ impl McpServer {
             }),
         };
 
-        match result {
+        Some(match result {
             Ok(value) => JsonRpcResponse {
                 jsonrpc: "2.0".into(),
                 id,
@@ -545,7 +820,7 @@ impl McpServer {
                 result: None,
                 error: Some(error),
             },
-        }
+        })
     }
 
     fn handle_initialize(&self, _params: Option<Value>) -> Result<Value, JsonRpcError> {
@@ -603,7 +878,8 @@ impl McpServer {
             message: "Missing 'query' parameter".into(),
         })?;
 
-        let repo = args["repo"].as_str().unwrap_or(".");
+        let repos = self.read_set(&args);
+        self.emit(format!("search: {query:?} in {}", repos.join(", ")));
 
         let mode_str = args["mode"].as_str().unwrap_or("hybrid");
         let mode = mode_str.parse::<SearchMode>().unwrap_or(SearchMode::Hybrid);
@@ -615,50 +891,94 @@ impl McpServer {
         let exclude_globs = string_array(&args, "exclude");
         let min_score = args["min_score"].as_f64();
         let format = args["format"].as_str().unwrap_or("default");
+        let lang_slice: Option<&[String]> = if lang.is_empty() { None } else { Some(&lang) };
 
-        let index_arc = self
-            .cache
-            .get_or_load(repo, false)
-            .await
-            .map_err(|e| JsonRpcError {
+        // Single-repo path: unchanged, and keeps tree-sitter scope labels.
+        if repos.len() == 1 {
+            let index_arc = self.load_repo(&repos[0]).await.map_err(|e| JsonRpcError {
                 code: -32000,
                 message: e.to_string(),
             })?;
-        let index = index_arc.read().await;
-
-        let glob_paths =
-            filter::resolve_path_filter(&index, &path_globs, &exclude_globs).map_err(|e| {
-                JsonRpcError {
+            let index = index_arc.read().await;
+            let glob_paths = filter::resolve_path_filter(&index, &path_globs, &exclude_globs)
+                .map_err(|e| JsonRpcError {
                     code: -32000,
                     message: e.to_string(),
+                })?;
+            let mut results =
+                index.search(query, top_k, mode, None, lang_slice, glob_paths.as_deref());
+            if let Some(threshold) = min_score {
+                results.retain(|r| r.score >= threshold);
+            }
+            if results.is_empty() {
+                return Ok(json!({"content": [{"type": "text", "text": "No results found."}]}));
+            }
+            let text = match format {
+                "paths" => format_results_paths(&results),
+                "unique_paths" => format_results_unique_paths(&results),
+                _ => {
+                    let header = format!("Search results for: {query:?} (mode={mode_str})");
+                    format_results(&header, &results, Some(index.symbols()))
                 }
-            })?;
-        let lang_slice: Option<&[String]> = if lang.is_empty() { None } else { Some(&lang) };
-        let path_slice: Option<&[String]> = glob_paths.as_deref();
-
-        let mut results = index.search(query, top_k, mode, None, lang_slice, path_slice);
-        if let Some(threshold) = min_score {
-            results.retain(|r| r.score >= threshold);
+            };
+            return Ok(json!({"content": [{"type": "text", "text": text}]}));
         }
 
-        if results.is_empty() {
-            return Ok(json!({
-                "content": [{"type": "text", "text": "No results found."}]
-            }));
+        // Multi-repo read-set: query each repo, qualify hit paths with the repo
+        // name so they stay unambiguous, then merge by score. Scope labels are
+        // omitted (they would need a single index's symbol table).
+        let mut merged: Vec<veles_core::types::SearchResult> = Vec::new();
+        for repo in &repos {
+            let index_arc = match self.load_repo(repo).await {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("veles: read-set skipping {repo}: {e}");
+                    continue;
+                }
+            };
+            let index = index_arc.read().await;
+            let glob_paths = match filter::resolve_path_filter(&index, &path_globs, &exclude_globs)
+            {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("veles: read-set skipping {repo}: {e}");
+                    continue;
+                }
+            };
+            let mut results =
+                index.search(query, top_k, mode, None, lang_slice, glob_paths.as_deref());
+            if let Some(threshold) = min_score {
+                results.retain(|r| r.score >= threshold);
+            }
+            let label = repo_display(repo);
+            for r in results.iter_mut() {
+                r.chunk.file_path = format!("{label}/{}", r.chunk.file_path);
+            }
+            merged.extend(results);
         }
+
+        if merged.is_empty() {
+            return Ok(json!({"content": [{"type": "text", "text": "No results found."}]}));
+        }
+        merged.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        merged.truncate(top_k);
 
         let text = match format {
-            "paths" => format_results_paths(&results),
-            "unique_paths" => format_results_unique_paths(&results),
+            "paths" => format_results_paths(&merged),
+            "unique_paths" => format_results_unique_paths(&merged),
             _ => {
-                let header = format!("Search results for: {query:?} (mode={mode_str})");
-                format_results(&header, &results, Some(index.symbols()))
+                let header = format!(
+                    "Search results for: {query:?} (mode={mode_str}, {} repos)",
+                    repos.len()
+                );
+                format_results(&header, &merged, None)
             }
         };
-
-        Ok(json!({
-            "content": [{"type": "text", "text": text}]
-        }))
+        Ok(json!({"content": [{"type": "text", "text": text}]}))
     }
 
     async fn handle_defs(&self, args: Value) -> Result<Value, JsonRpcError> {
@@ -667,18 +987,14 @@ impl McpServer {
             message: "Missing 'name' parameter".into(),
         })?;
 
-        let repo = args["repo"].as_str().unwrap_or(".");
+        let repo = self.repo_arg(&args);
         let lang = string_array(&args, "lang");
         let kind_filter = args["kind"].as_str().map(|s| s.to_ascii_lowercase());
 
-        let index_arc = self
-            .cache
-            .get_or_load(repo, false)
-            .await
-            .map_err(|e| JsonRpcError {
-                code: -32000,
-                message: e.to_string(),
-            })?;
+        let index_arc = self.load_repo(repo).await.map_err(|e| JsonRpcError {
+            code: -32000,
+            message: e.to_string(),
+        })?;
         let index = index_arc.read().await;
 
         let mut hits: Vec<&Symbol> = index
@@ -716,16 +1032,12 @@ impl McpServer {
             code: -32602,
             message: "Missing 'file_path' parameter".into(),
         })?;
-        let repo = args["repo"].as_str().unwrap_or(".");
+        let repo = self.repo_arg(&args);
 
-        let index_arc = self
-            .cache
-            .get_or_load(repo, false)
-            .await
-            .map_err(|e| JsonRpcError {
-                code: -32000,
-                message: e.to_string(),
-            })?;
+        let index_arc = self.load_repo(repo).await.map_err(|e| JsonRpcError {
+            code: -32000,
+            message: e.to_string(),
+        })?;
         let index = index_arc.read().await;
 
         let mut hits = index.symbols_for_file(file_path);
@@ -750,18 +1062,14 @@ impl McpServer {
             code: -32602,
             message: "Missing 'name' parameter".into(),
         })?;
-        let repo = args["repo"].as_str().unwrap_or(".");
+        let repo = self.repo_arg(&args);
         let top_k = args["top_k"].as_u64().unwrap_or(10) as usize;
         let format = args["format"].as_str().unwrap_or("default");
 
-        let index_arc = self
-            .cache
-            .get_or_load(repo, false)
-            .await
-            .map_err(|e| JsonRpcError {
-                code: -32000,
-                message: e.to_string(),
-            })?;
+        let index_arc = self.load_repo(repo).await.map_err(|e| JsonRpcError {
+            code: -32000,
+            message: e.to_string(),
+        })?;
         let index = index_arc.read().await;
 
         let mut defs: Vec<&Symbol> = index.symbols().iter().filter(|s| s.name == name).collect();
@@ -875,16 +1183,12 @@ impl McpServer {
     }
 
     async fn handle_stats(&self, args: Value) -> Result<Value, JsonRpcError> {
-        let repo = args["repo"].as_str().unwrap_or(".");
+        let repo = self.repo_arg(&args);
 
-        let index_arc = self
-            .cache
-            .get_or_load(repo, false)
-            .await
-            .map_err(|e| JsonRpcError {
-                code: -32000,
-                message: e.to_string(),
-            })?;
+        let index_arc = self.load_repo(repo).await.map_err(|e| JsonRpcError {
+            code: -32000,
+            message: e.to_string(),
+        })?;
         let index = index_arc.read().await;
 
         let stats = index.stats();
@@ -917,7 +1221,7 @@ impl McpServer {
     }
 
     async fn handle_update(&self, args: Value) -> Result<Value, JsonRpcError> {
-        let repo = args["repo"].as_str().unwrap_or(".");
+        let repo = self.repo_arg(&args);
         if repo.starts_with("https://") || repo.starts_with("http://") {
             return Err(JsonRpcError {
                 code: -32000,
@@ -932,80 +1236,39 @@ impl McpServer {
                 message: format!("Path is not a directory: {repo}"),
             });
         }
-        let path_buf = path.to_path_buf();
-
-        let index_arc = self
-            .cache
-            .get_or_load(repo, false)
-            .await
-            .map_err(|e| JsonRpcError {
-                code: -32000,
-                message: e.to_string(),
-            })?;
-        let mut index = index_arc.write().await;
-
-        let started = std::time::Instant::now();
-        let report = index
-            .update_from_path(&path_buf)
-            .map_err(|e| JsonRpcError {
-                code: -32000,
-                message: e.to_string(),
-            })?;
-        let secs = started.elapsed().as_secs_f64();
-
-        let text = if report.is_noop() {
-            format!(
-                "Index is up to date in {secs:.2}s ({} chunks, no file changes detected).",
-                report.total_chunks
-            )
-        } else {
-            // Persist only when something actually changed (chunk-level edits
-            // or a manifest-only mtime refresh).
-            index.save(&path_buf).map_err(|e| JsonRpcError {
-                code: -32000,
-                message: format!("update applied in memory but save failed: {e}"),
-            })?;
-            if report.added_files + report.modified_files + report.removed_files == 0 {
-                format!(
-                    "Refreshed manifest in {secs:.2}s — {} file(s) had stale mtime but unchanged content (kept {} chunks). Persisted to {}/.veles.",
-                    report.mtime_refreshed_files, report.total_chunks, repo,
-                )
-            } else {
-                format!(
-                    "Updated in {secs:.2}s — +{} added, ~{} modified, -{} removed, ⟳{} mtime-only (kept {} chunks, embedded {} new, total {}). Persisted to {}/.veles.",
-                    report.added_files,
-                    report.modified_files,
-                    report.removed_files,
-                    report.mtime_refreshed_files,
-                    report.kept_chunks,
-                    report.new_chunks,
-                    report.total_chunks,
-                    repo,
-                )
-            }
-        };
-
+        // Reader model: this process never writes. The repository's coordinator
+        // daemon watches and republishes automatically; `update` just ensures a
+        // coordinator exists and reloads the latest committed generation.
+        let index_arc = self.load_repo(repo).await.map_err(|e| JsonRpcError {
+            code: -32000,
+            message: e.to_string(),
+        })?;
+        let chunks = index_arc.read().await.stats().total_chunks;
+        let generation = veles_core::persist::current_generation(path)
+            .map(|g| g.to_string())
+            .unwrap_or_else(|| "none".into());
         Ok(json!({
-            "content": [{"type": "text", "text": text}]
+            "content": [{"type": "text", "text": format!(
+                "This workspace is indexed automatically by its Veles coordinator; \
+                 manual update is unnecessary. Serving committed generation {generation} \
+                 ({chunks} chunks). Edits are picked up within ~1.5s and reloaded on the \
+                 next request."
+            )}]
         }))
     }
 
     async fn handle_list_symbols(&self, args: Value) -> Result<Value, JsonRpcError> {
-        let repo = args["repo"].as_str().unwrap_or(".");
+        let repo = self.repo_arg(&args);
         let kind_filter = args["kind"].as_str().map(|s| s.to_ascii_lowercase());
         let lang = string_array(&args, "lang");
         let path_globs = string_array(&args, "path");
         let exclude_globs = string_array(&args, "exclude");
         let limit = args["limit"].as_u64().unwrap_or(200) as usize;
 
-        let index_arc = self
-            .cache
-            .get_or_load(repo, false)
-            .await
-            .map_err(|e| JsonRpcError {
-                code: -32000,
-                message: e.to_string(),
-            })?;
+        let index_arc = self.load_repo(repo).await.map_err(|e| JsonRpcError {
+            code: -32000,
+            message: e.to_string(),
+        })?;
         let index = index_arc.read().await;
 
         // Resolve globs against the index's known file set. None means
@@ -1069,19 +1332,15 @@ impl McpServer {
     }
 
     async fn handle_files(&self, args: Value) -> Result<Value, JsonRpcError> {
-        let repo = args["repo"].as_str().unwrap_or(".");
+        let repo = self.repo_arg(&args);
         let lang = string_array(&args, "lang");
         let path_globs = string_array(&args, "path");
         let exclude_globs = string_array(&args, "exclude");
 
-        let index_arc = self
-            .cache
-            .get_or_load(repo, false)
-            .await
-            .map_err(|e| JsonRpcError {
-                code: -32000,
-                message: e.to_string(),
-            })?;
+        let index_arc = self.load_repo(repo).await.map_err(|e| JsonRpcError {
+            code: -32000,
+            message: e.to_string(),
+        })?;
         let index = index_arc.read().await;
 
         let glob_paths =
@@ -1147,16 +1406,12 @@ impl McpServer {
             code: -32602,
             message: "Missing 'line' parameter".into(),
         })? as usize;
-        let repo = args["repo"].as_str().unwrap_or(".");
+        let repo = self.repo_arg(&args);
 
-        let index_arc = self
-            .cache
-            .get_or_load(repo, false)
-            .await
-            .map_err(|e| JsonRpcError {
-                code: -32000,
-                message: e.to_string(),
-            })?;
+        let index_arc = self.load_repo(repo).await.map_err(|e| JsonRpcError {
+            code: -32000,
+            message: e.to_string(),
+        })?;
         let index = index_arc.read().await;
 
         // Innermost = symbol with the smallest range that still contains `line`.
@@ -1208,7 +1463,7 @@ impl McpServer {
             code: -32602,
             message: "Missing 'end_line' parameter".into(),
         })? as usize;
-        let repo = args["repo"].as_str().unwrap_or(".");
+        let repo = self.repo_arg(&args);
 
         if start_line == 0 {
             return Err(JsonRpcError {
@@ -1298,7 +1553,7 @@ impl McpServer {
     }
 
     async fn handle_status(&self, args: Value) -> Result<Value, JsonRpcError> {
-        let repo = args["repo"].as_str().unwrap_or(".");
+        let repo = self.repo_arg(&args);
         if repo.starts_with("https://") || repo.starts_with("http://") {
             return Err(JsonRpcError {
                 code: -32000,
@@ -1383,21 +1638,17 @@ impl McpServer {
             message: "Missing 'line' parameter".into(),
         })? as usize;
 
-        let repo = args["repo"].as_str().unwrap_or(".");
+        let repo = self.repo_arg(&args);
         let top_k = args["top_k"].as_u64().unwrap_or(5) as usize;
         let format = args["format"].as_str().unwrap_or("default");
         let lang = string_array(&args, "lang");
         let path_globs = string_array(&args, "path");
         let exclude_globs = string_array(&args, "exclude");
 
-        let index_arc = self
-            .cache
-            .get_or_load(repo, false)
-            .await
-            .map_err(|e| JsonRpcError {
-                code: -32000,
-                message: e.to_string(),
-            })?;
+        let index_arc = self.load_repo(repo).await.map_err(|e| JsonRpcError {
+            code: -32000,
+            message: e.to_string(),
+        })?;
         let index = index_arc.read().await;
 
         let chunk = index
@@ -1439,6 +1690,65 @@ impl McpServer {
             "content": [{"type": "text", "text": text}]
         }))
     }
+}
+
+/// `[related]` section of `<workspace>/.veles/config.toml`.
+#[derive(Debug, Default, Deserialize)]
+struct WorkspaceConfig {
+    #[serde(default)]
+    related: RelatedConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RelatedConfig {
+    #[serde(default)]
+    repos: Vec<String>,
+}
+
+/// Load and canonicalize the `[related]` read-set from
+/// `<workspace>/.veles/config.toml`. Relative repo paths resolve against the
+/// workspace. An absent/unreadable/invalid config, or an unresolvable repo, is
+/// skipped (with a warning for malformed input) — never fatal.
+fn load_related_repos(workspace: &str) -> Vec<String> {
+    let ws = Path::new(workspace);
+    let cfg_path = veles_core::persist::index_dir_for(ws).join("config.toml");
+    let Ok(text) = std::fs::read_to_string(&cfg_path) else {
+        return Vec::new();
+    };
+    let cfg: WorkspaceConfig = match toml::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("veles: ignoring {} ({e})", cfg_path.display());
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for r in cfg.related.repos {
+        let p = if Path::new(&r).is_absolute() {
+            PathBuf::from(&r)
+        } else {
+            ws.join(&r)
+        };
+        match std::fs::canonicalize(&p) {
+            Ok(c) => {
+                let key = c.to_string_lossy().into_owned();
+                if key != workspace && !out.contains(&key) {
+                    out.push(key);
+                }
+            }
+            Err(e) => eprintln!("veles: related repo {r:?} unresolved ({e})"),
+        }
+    }
+    out
+}
+
+/// Short label for a repo path (its final component), used to qualify hit
+/// paths when searching a multi-repo read-set.
+fn repo_display(repo: &str) -> String {
+    Path::new(repo)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| repo.to_string())
 }
 
 /// Pull a `Vec<String>` from a JSON arg that's either an array of strings or absent.
@@ -1527,4 +1837,91 @@ fn format_results_unique_paths(results: &[veles_core::types::SearchResult]) -> S
         }
     }
     out.join("\n")
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn initialized_notification_has_no_response() {
+        let model = veles_core::model::load_model(None).expect("test model");
+        let server = McpServer::new(model);
+        let response = server
+            .handle_request(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: None,
+                method: "notifications/initialized".into(),
+                params: None,
+            })
+            .await;
+        assert!(response.is_none());
+    }
+
+    /// Reader model: the MCP serves an already-committed generation and
+    /// registers a reader lease, without writing the index itself. (The
+    /// coordinator daemon is exercised end-to-end in the integration tests;
+    /// here we pre-publish a generation to stand in for it.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reader_serves_committed_index_and_holds_a_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.md"), "# searchable workspace note\n").unwrap();
+        let key = dir.path().to_string_lossy().into_owned();
+
+        // Stand in for a coordinator: build + publish one generation.
+        let model = veles_core::model::load_model(None).expect("test model");
+        let cache = veles_core::cache::IndexCache::new(model);
+        let built = cache.get_or_load(&key, true).await.expect("build");
+        built.write().await.save(dir.path()).expect("publish");
+        assert!(veles_core::persist::current_generation(dir.path()).is_some());
+
+        // A reader server reads it and never writes.
+        let model = veles_core::model::load_model(None).expect("test model");
+        let server = McpServer::new(model)
+            .with_default_repo(key.clone())
+            .with_include_text_files(true);
+        let index = server.load_repo(&key).await.expect("read committed index");
+        assert!(
+            index
+                .read()
+                .await
+                .chunks()
+                .iter()
+                .any(|chunk| chunk.file_path == "notes.md")
+        );
+
+        // The reader registered a lease so the coordinator knows it is needed.
+        assert_eq!(veles_core::lease::count_fresh(dir.path()), 1);
+    }
+
+    #[test]
+    fn read_set_loads_related_repos_from_config() {
+        let ws = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        // No config -> read-set is just the workspace.
+        assert!(super::load_related_repos(ws.path().to_str().unwrap()).is_empty());
+
+        // Declare the sibling repo as related (absolute path).
+        std::fs::create_dir_all(ws.path().join(".veles")).unwrap();
+        std::fs::write(
+            ws.path().join(".veles").join("config.toml"),
+            format!("[related]\nrepos = [\"{}\"]\n", other.path().display()),
+        )
+        .unwrap();
+
+        let related = super::load_related_repos(ws.path().to_str().unwrap());
+        let expect = std::fs::canonicalize(other.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(related, vec![expect]);
+    }
+
+    #[test]
+    fn repo_display_is_the_final_path_component() {
+        assert_eq!(
+            super::repo_display("/home/me/projects/agent-notes"),
+            "agent-notes"
+        );
+    }
 }

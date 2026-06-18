@@ -103,6 +103,8 @@ async fn main() -> Result<()> {
             handlers::handle_update(path, multilingual)
         }
 
+        Some(Commands::Transform { config }) => handlers::handle_transform(config),
+
         Some(Commands::Status { path }) => handlers::handle_status(path),
 
         Some(Commands::Clean { path }) => handlers::handle_clean(path),
@@ -140,7 +142,50 @@ async fn main() -> Result<()> {
 
         Some(Commands::ServeGrpc { addr }) => handlers::handle_serve_grpc(addr).await,
 
-        Some(Commands::ServeMcp { .. }) => handlers::handle_serve_mcp().await,
+        Some(Commands::ServeMcp {
+            path,
+            include_text_files,
+            watch,
+            dashboard,
+            no_dashboard,
+            dashboard_port,
+            no_dashboard_open,
+        }) => {
+            // Dashboard defaults ON in a `--features dashboard` build (served by
+            // each spawned coordinator); `--no-dashboard` opts out. Auto-open is
+            // on when served unless `--no-dashboard-open`.
+            let dashboard = !no_dashboard && (dashboard || cfg!(feature = "dashboard"));
+            let dashboard_open = dashboard && !no_dashboard_open;
+            handlers::handle_serve_mcp(
+                path,
+                include_text_files,
+                watch,
+                dashboard,
+                dashboard_port,
+                dashboard_open,
+            )
+            .await
+        }
+
+        Some(Commands::Coordinator {
+            path,
+            include_text_files,
+            dashboard,
+            no_dashboard,
+            dashboard_port,
+            no_dashboard_open,
+        }) => {
+            let dashboard = !no_dashboard && (dashboard || cfg!(feature = "dashboard"));
+            let dashboard_open = dashboard && !no_dashboard_open;
+            handlers::handle_coordinator(
+                path,
+                include_text_files,
+                dashboard,
+                dashboard_port,
+                dashboard_open,
+            )
+            .await
+        }
 
         None => handlers::handle_default().await,
     }

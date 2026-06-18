@@ -145,6 +145,18 @@ pub enum Commands {
         multilingual: bool,
     },
 
+    /// Run an ingest pipeline once: for each stage, (re)derive changed
+    /// sources via their external transform commands and (incrementally)
+    /// index the destination. Idempotent and lock-guarded — safe to re-run.
+    ///
+    /// veles stays format-blind: the transform command owns all knowledge of
+    /// the source format and emits indexable text on stdout.
+    Transform {
+        /// Path to a pipeline config (JSON). See `veles.pipeline.json`.
+        #[arg(default_value = "veles.pipeline.json")]
+        config: String,
+    },
+
     /// Show stats about the persisted index at `<path>/.veles/`.
     Status {
         /// Local path of the indexed repo (default: current directory).
@@ -168,11 +180,60 @@ pub enum Commands {
 
     /// Start an MCP server over stdio.
     ServeMcp {
-        /// Optional local path to pre-index at startup.
+        /// Workspace used when a tool omits `repo`, and preloaded for the
+        /// dashboard. Defaults to VELES_WORKSPACE, CLAUDE_PROJECT_DIR, then
+        /// the server process's current directory.
         path: Option<String>,
         /// Also index non-code text files.
         #[arg(long)]
         include_text_files: bool,
+        /// Deprecated compatibility flag. Workspace updates are automatic.
+        #[arg(long)]
+        watch: bool,
+        /// Explicitly request the per-repo dashboard. In a `--features dashboard`
+        /// build the dashboard is already on by default; this only matters for a
+        /// stock build. The dashboard is served by each repo's coordinator.
+        #[arg(long)]
+        dashboard: bool,
+        /// Opt out of the (default-on) dashboard for coordinators this server spawns.
+        #[arg(long)]
+        no_dashboard: bool,
+        /// Preferred dashboard port — only a preference. Each coordinator binds
+        /// its OWN port and falls back to a free one if busy; never assume a
+        /// fixed port. 0 = always OS-chosen.
+        #[arg(long, default_value_t = 0)]
+        dashboard_port: u16,
+        /// Opt out of auto-opening the dashboard in a browser (on by default
+        /// when the dashboard is served — one tab per repository).
+        #[arg(long)]
+        no_dashboard_open: bool,
+    },
+
+    /// Internal: run the per-repository coordinator daemon — the sole writer
+    /// for one repository (holds the writer lock, watches, indexes, publishes,
+    /// serves the dashboard, idle-exits when no reader remains). Normally
+    /// spawned automatically by `serve-mcp`; not part of the everyday UX.
+    #[command(hide = true)]
+    Coordinator {
+        /// Repository to coordinate.
+        path: String,
+        /// Also index non-code text files.
+        #[arg(long)]
+        include_text_files: bool,
+        /// Explicitly request the dashboard (on by default in a `--features
+        /// dashboard` build).
+        #[arg(long)]
+        dashboard: bool,
+        /// Opt out of the (default-on) dashboard.
+        #[arg(long)]
+        no_dashboard: bool,
+        /// Preferred dashboard port (0 = OS-chosen). Only a preference; a busy
+        /// port falls back to a free one — each coordinator binds its own.
+        #[arg(long, default_value_t = 0)]
+        dashboard_port: u16,
+        /// Opt out of auto-opening the dashboard when the daemon starts.
+        #[arg(long)]
+        no_dashboard_open: bool,
     },
 
     /// List definitions in a single file (functions, structs, classes, ...).
