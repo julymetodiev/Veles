@@ -12,7 +12,8 @@ pub const MULTILINGUAL_MODEL_NAME: &str = "minishlab/potion-multilingual-128M";
 
 /// Load a model from a HuggingFace model ID or local path.
 pub fn load_model(model_path: Option<&str>) -> Result<StaticModel> {
-    let path = model_path.unwrap_or(DEFAULT_MODEL_NAME);
+    let env_model = std::env::var("VELES_MODEL").ok();
+    let path = model_path.or(env_model.as_deref()).unwrap_or(DEFAULT_MODEL_NAME);
     let model = StaticModel::from_pretrained(path, None, None, None)?;
     Ok(model)
 }
