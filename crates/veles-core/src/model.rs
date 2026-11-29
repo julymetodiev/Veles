@@ -22,3 +22,8 @@ pub fn load_model(model_path: Option<&str>) -> Result<StaticModel> {
 pub fn load_multilingual_model() -> Result<StaticModel> {
     load_model(Some(MULTILINGUAL_MODEL_NAME))
 }
+
+/// The model `load_model(None)` loads: `VELES_MODEL` when set, else the default.
+pub fn configured_model_name() -> String {
+    std::env::var("VELES_MODEL").unwrap_or_else(|_| DEFAULT_MODEL_NAME.to_string())
+}

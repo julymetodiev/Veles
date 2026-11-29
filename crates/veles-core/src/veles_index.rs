@@ -735,9 +735,9 @@ fn build_manifest(
     let model_name = if include_text_files {
         // Heuristic; the field is informational. Real model name is set
         // explicitly by the caller via persist::save when relevant.
-        crate::model::DEFAULT_MODEL_NAME.to_string()
+        crate::model::configured_model_name()
     } else {
-        crate::model::DEFAULT_MODEL_NAME.to_string()
+        crate::model::configured_model_name()
     };
     let mut manifest = Manifest::new(&model_name, dense.dim(), include_text_files);
     manifest.total_chunks = chunks.len();
