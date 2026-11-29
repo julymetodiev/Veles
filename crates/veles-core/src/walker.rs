@@ -369,6 +369,7 @@ pub fn walk_files<'a>(
         .git_ignore(true) // respect .gitignore
         .git_global(true) // respect global gitignore
         .git_exclude(true) // respect .git/info/exclude
+        .parents(std::env::var_os("VELES_NO_IGNORE_PARENT").is_none()) // ripgrep --no-ignore-parent
         .build()
         .filter_map(move |entry| {
             let entry = entry.ok()?;
