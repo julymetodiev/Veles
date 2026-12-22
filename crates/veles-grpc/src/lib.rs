@@ -41,7 +41,9 @@ use tonic::{Request, Response, Status};
 use veles_core::cache::IndexCache;
 use veles_core::types::SearchMode;
 
-// Include the generated protobuf code.
+// Include the generated protobuf code. The generated client returns
+// `tonic::Status` by value, which clippy finds too large; not ours to change.
+#[allow(clippy::result_large_err)]
 pub mod proto {
     tonic::include_proto!("veles");
 }
