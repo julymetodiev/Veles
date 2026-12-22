@@ -38,10 +38,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
 use dashmap::DashMap;
-use model2vec_rs::model::StaticModel;
 use tokio::sync::{OnceCell, RwLock};
 
 use crate::VelesIndex;
+use crate::model::Model;
 use crate::persist;
 
 /// How many `VelesIndex` entries the cache keeps before evicting LRU.
@@ -62,7 +62,7 @@ struct CacheEntry {
 /// Lockfree-ish process cache of loaded indexes.
 pub struct IndexCache {
     entries: DashMap<String, CacheEntry>,
-    model: StaticModel,
+    model: Model,
     capacity: usize,
     /// Global monotonic clock for LRU ordering.
     counter: AtomicU64,
@@ -70,12 +70,12 @@ pub struct IndexCache {
 
 impl IndexCache {
     /// Build a cache with the default capacity (`DEFAULT_CACHE_SIZE`).
-    pub fn new(model: StaticModel) -> Self {
+    pub fn new(model: Model) -> Self {
         Self::with_capacity(model, DEFAULT_CACHE_SIZE)
     }
 
     /// Build a cache with an explicit capacity.
-    pub fn with_capacity(model: StaticModel, capacity: usize) -> Self {
+    pub fn with_capacity(model: Model, capacity: usize) -> Self {
         Self {
             entries: DashMap::with_capacity(capacity.max(1)),
             model,
@@ -160,6 +160,11 @@ impl IndexCache {
         self.entries.is_empty()
     }
 
+    /// Name of the model every index in this cache uses.
+    pub fn model_name(&self) -> &str {
+        self.model.name()
+    }
+
     /// Configured capacity.
     pub fn capacity(&self) -> usize {
         self.capacity
@@ -223,7 +228,7 @@ impl IndexCache {
 mod tests {
     use super::*;
 
-    fn test_model() -> StaticModel {
+    fn test_model() -> Model {
         crate::model::load_model(None).expect("test model load")
     }
 

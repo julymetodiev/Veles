@@ -59,7 +59,7 @@ pub struct VelesServiceImpl {
 }
 
 impl VelesServiceImpl {
-    pub fn new(model: model2vec_rs::model::StaticModel) -> Self {
+    pub fn new(model: veles_core::model::Model) -> Self {
         Self {
             cache: Arc::new(IndexCache::new(model)),
         }
@@ -202,7 +202,7 @@ impl VelesService for VelesServiceImpl {
 }
 
 /// Run the gRPC server on the given address.
-pub async fn serve(addr: &str, model: model2vec_rs::model::StaticModel) -> anyhow::Result<()> {
+pub async fn serve(addr: &str, model: veles_core::model::Model) -> anyhow::Result<()> {
     let service = VelesServiceImpl::new(model);
     let addr: std::net::SocketAddr = addr.parse()?;
 

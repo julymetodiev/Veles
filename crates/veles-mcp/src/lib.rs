@@ -453,7 +453,7 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    pub fn new(model: model2vec_rs::model::StaticModel) -> Self {
+    pub fn new(model: veles_core::model::Model) -> Self {
         Self {
             cache: Arc::new(veles_core::cache::IndexCache::new(model)),
             server_info: json!({
@@ -916,6 +916,19 @@ impl McpServer {
         }))
     }
 
+    /// Why this server's model can't be used with the on-disk index, if so.
+    /// Indexes in an older format are rebuilt anyway, so they never mismatch.
+    fn model_mismatch(&self, manifest: &veles_core::persist::Manifest) -> Option<String> {
+        let loaded = self.cache.model_name();
+        (manifest.is_compatible() && manifest.model_name != loaded).then(|| {
+            format!(
+                "Index was built with model `{}`, but this server runs `{loaded}`. \
+                 Set VELES_MODEL to the index's model, or run `veles index --force` with the server's model.",
+                manifest.model_name
+            )
+        })
+    }
+
     async fn handle_update(&self, args: Value) -> Result<Value, JsonRpcError> {
         let repo = args["repo"].as_str().unwrap_or(".");
         if repo.starts_with("https://") || repo.starts_with("http://") {
@@ -934,6 +947,23 @@ impl McpServer {
         }
         let path_buf = path.to_path_buf();
 
+        let on_disk = veles_core::persist::index_exists(&path_buf)
+            .then(|| veles_core::persist::load_manifest(&path_buf).ok())
+            .flatten();
+        // Someone chose another model for this index: don't overwrite it.
+        if let Some(manifest) = &on_disk
+            && let Some(message) = self.model_mismatch(manifest)
+        {
+            return Err(JsonRpcError {
+                code: -32000,
+                message,
+            });
+        }
+        // `get_or_load` rebuilds in memory when the on-disk format is
+        // incompatible. Replace the old index here, otherwise every server
+        // start pays for that rebuild again.
+        let replace_on_disk = on_disk.is_some_and(|m| !m.is_compatible());
+
         let index_arc = self
             .cache
             .get_or_load(repo, false)
@@ -943,12 +973,6 @@ impl McpServer {
                 message: e.to_string(),
             })?;
         let mut index = index_arc.write().await;
-
-        // `get_or_load` rebuilds in memory when the on-disk format is
-        // incompatible. Replace the old index here, otherwise every server
-        // start pays for that rebuild again.
-        let replace_on_disk = veles_core::persist::index_exists(&path_buf)
-            && veles_core::persist::load_manifest(&path_buf).is_ok_and(|m| !m.is_compatible());
 
         let started = std::time::Instant::now();
         let report = index
@@ -1376,6 +1400,9 @@ impl McpServer {
                 manifest.format_version,
                 veles_core::persist::FORMAT_VERSION
             ));
+        } else if let Some(message) = self.model_mismatch(&manifest) {
+            lines.push(String::new());
+            lines.push(message);
         } else if added + modified + removed + mtime_only == 0 {
             lines.push(String::new());
             lines.push("Up to date.".to_string());
@@ -1592,5 +1619,29 @@ mod tests {
 
         let status = server.handle_status(args).await.ok().unwrap();
         assert!(text(&status).contains("Up to date"), "{}", text(&status));
+    }
+
+    #[tokio::test]
+    async fn update_keeps_an_index_built_with_another_model() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn hello() {}\n").unwrap();
+        let model = veles_core::model::load_model(None).unwrap();
+        let other = veles_core::model::Model::new((*model).clone(), "other/model");
+        VelesIndex::from_path(dir.path(), Some(other), None, false)
+            .unwrap()
+            .save(dir.path())
+            .unwrap();
+        std::fs::write(dir.path().join("b.rs"), "fn added() {}\n").unwrap();
+
+        let server = McpServer::new(model);
+        let args = json!({"repo": dir.path().to_str().unwrap()});
+        let err = server.handle_update(args.clone()).await.err().unwrap();
+        assert!(err.message.contains("other/model"), "{}", err.message);
+        let manifest = persist::load_manifest(dir.path()).unwrap();
+        assert_eq!(manifest.model_name, "other/model");
+        assert_eq!(manifest.files.len(), 1);
+
+        let status = server.handle_status(args).await.ok().unwrap();
+        assert!(text(&status).contains("VELES_MODEL"), "{}", text(&status));
     }
 }

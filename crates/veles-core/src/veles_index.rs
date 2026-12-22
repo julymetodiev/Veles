@@ -4,14 +4,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
-use model2vec_rs::model::StaticModel;
 use rayon::prelude::*;
 
 use crate::chunker;
 use crate::index::dense::DenseIndex;
 use crate::index::search::{search_bm25, search_hybrid, search_semantic};
 use crate::index::sparse::Bm25Index;
-use crate::model;
+use crate::model::{self, Model};
 use crate::persist::{self, FileFingerprint, Manifest, UpdateReport};
 use crate::symbols::{self, Symbol};
 use crate::tokenizer::tokenize_into;
@@ -20,7 +19,7 @@ use crate::walker;
 
 /// Fast local code index with hybrid search.
 pub struct VelesIndex {
-    model: StaticModel,
+    model: Model,
     chunks: Vec<Chunk>,
     bm25_index: Bm25Index,
     dense_index: DenseIndex,
@@ -42,7 +41,7 @@ impl VelesIndex {
     /// Chunk file paths are stored relative to `path`.
     pub fn from_path(
         path: &Path,
-        model: Option<StaticModel>,
+        model: Option<Model>,
         extensions: Option<HashSet<String>>,
         include_text_files: bool,
     ) -> Result<Self> {
@@ -51,7 +50,7 @@ impl VelesIndex {
             bail!("Path is not a directory: {}", path.display());
         }
 
-        let model = model.unwrap_or(model::load_model(None)?);
+        let model = model.map_or_else(|| model::load_model(None), Ok)?;
         let exts = walker::filter_extensions(extensions.as_ref(), include_text_files);
         let (chunks, symbols) = collect_chunks_and_symbols(&path, &path, &exts)?;
 
@@ -64,6 +63,7 @@ impl VelesIndex {
 
         let manifest = Some(build_manifest(
             &path,
+            model.name(),
             &chunks,
             &dense_index,
             include_text_files,
@@ -85,7 +85,7 @@ impl VelesIndex {
     pub fn from_git(
         url: &str,
         ref_: Option<&str>,
-        model: Option<StaticModel>,
+        model: Option<Model>,
         include_text_files: bool,
     ) -> Result<Self> {
         let tmp_dir = tempfile::tempdir()?;
@@ -108,7 +108,7 @@ impl VelesIndex {
             bail!("git clone failed for {:?}:\n{}", url, stderr.trim());
         }
 
-        let model = model.unwrap_or(model::load_model(None)?);
+        let model = model.map_or_else(|| model::load_model(None), Ok)?;
         let resolved = tmp_path.canonicalize()?;
         let exts = walker::filter_extensions(None, include_text_files);
         let (chunks, symbols) = collect_chunks_and_symbols(&resolved, &resolved, &exts)?;
@@ -152,11 +152,18 @@ impl VelesIndex {
 
     /// Load a persisted index from `<repo_root>/.veles/`.
     ///
-    /// The `model` must match the model the index was built with — a mismatch
-    /// gives meaningless similarity scores. We check the model name in the
-    /// manifest against the provided model id (if known).
-    pub fn load(repo_root: &Path, model: StaticModel) -> Result<Self> {
+    /// Fails when the index was built with a model other than `model`: their
+    /// vectors are not comparable, so scores would be meaningless.
+    pub fn load(repo_root: &Path, model: Model) -> Result<Self> {
         let persisted = persist::load(repo_root)?;
+        let built_with = &persisted.manifest.model_name;
+        if built_with != model.name() {
+            bail!(
+                "Index was built with model `{built_with}`, but `{}` is loaded. \
+                 Use the same model, or run `veles index --force` to rebuild.",
+                model.name()
+            );
+        }
         let (file_mapping, language_mapping) = build_mappings(&persisted.chunks);
         Ok(Self {
             model,
@@ -574,7 +581,7 @@ impl VelesIndex {
     }
 
     /// Access the model used by this index.
-    pub fn model(&self) -> &StaticModel {
+    pub fn model(&self) -> &Model {
         &self.model
     }
 
@@ -677,7 +684,7 @@ fn collect_chunks_and_symbols(
 }
 
 /// Build BM25 and dense indexes from chunks.
-fn build_indexes(model: &StaticModel, chunks: &[Chunk]) -> (Bm25Index, DenseIndex) {
+fn build_indexes(model: &Model, chunks: &[Chunk]) -> (Bm25Index, DenseIndex) {
     let bm25_index = build_bm25(chunks);
 
     // Build dense index. Embedding is single-call (`model.encode` batches
@@ -728,18 +735,12 @@ fn build_bm25(chunks: &[Chunk]) -> Bm25Index {
 /// Build a fresh `Manifest` describing a freshly-built index over `repo_root`.
 fn build_manifest(
     repo_root: &Path,
+    model_name: &str,
     chunks: &[Chunk],
     dense: &DenseIndex,
     include_text_files: bool,
 ) -> Manifest {
-    let model_name = if include_text_files {
-        // Heuristic; the field is informational. Real model name is set
-        // explicitly by the caller via persist::save when relevant.
-        crate::model::configured_model_name()
-    } else {
-        crate::model::configured_model_name()
-    };
-    let mut manifest = Manifest::new(&model_name, dense.dim(), include_text_files);
+    let mut manifest = Manifest::new(model_name, dense.dim(), include_text_files);
     manifest.total_chunks = chunks.len();
 
     // Aggregate chunk counts per file.
@@ -801,4 +802,26 @@ fn build_mappings(chunks: &[Chunk]) -> (HashMap<String, Vec<usize>>, HashMap<Str
     }
 
     (file_mapping, language_mapping)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_names_the_model_and_load_rejects_another() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn hello() {}\n").unwrap();
+        let loaded = model::load_model(None).unwrap();
+        let custom = Model::new((*loaded).clone(), "custom/model");
+
+        let index = VelesIndex::from_path(dir.path(), Some(custom.clone()), None, false).unwrap();
+        assert_eq!(index.manifest().unwrap().model_name, "custom/model");
+        index.save(dir.path()).unwrap();
+
+        assert!(VelesIndex::load(dir.path(), custom).is_ok());
+        let other = Model::new((*loaded).clone(), "other/model");
+        let err = VelesIndex::load(dir.path(), other).err().unwrap();
+        assert!(err.to_string().contains("custom/model"), "{err}");
+    }
 }

@@ -42,7 +42,7 @@ pub fn open_index(
     VelesIndex::from_path(Path::new(path), Some(model), None, include_text_files)
 }
 
-pub fn load_model(multilingual: bool) -> Result<model::StaticModel> {
+pub fn load_model(multilingual: bool) -> Result<model::Model> {
     if multilingual {
         model::load_multilingual_model()
     } else {
