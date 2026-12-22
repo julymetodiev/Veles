@@ -944,6 +944,12 @@ impl McpServer {
             })?;
         let mut index = index_arc.write().await;
 
+        // `get_or_load` rebuilds in memory when the on-disk format is
+        // incompatible. Replace the old index here, otherwise every server
+        // start pays for that rebuild again.
+        let replace_on_disk = veles_core::persist::index_exists(&path_buf)
+            && veles_core::persist::load_manifest(&path_buf).is_ok_and(|m| !m.is_compatible());
+
         let started = std::time::Instant::now();
         let report = index
             .update_from_path(&path_buf)
@@ -953,7 +959,16 @@ impl McpServer {
             })?;
         let secs = started.elapsed().as_secs_f64();
 
-        let text = if report.is_noop() {
+        let text = if replace_on_disk {
+            index.save(&path_buf).map_err(|e| JsonRpcError {
+                code: -32000,
+                message: format!("index rebuilt in memory but save failed: {e}"),
+            })?;
+            format!(
+                "Rebuilt the index: the one on disk had an incompatible format ({} chunks). Persisted to {repo}/.veles.",
+                report.total_chunks
+            )
+        } else if report.is_noop() {
             format!(
                 "Index is up to date in {secs:.2}s ({} chunks, no file changes detected).",
                 report.total_chunks
@@ -1353,7 +1368,15 @@ impl McpServer {
             format!("  removed          : {removed}"),
             format!("  mtime-only       : {mtime_only}"),
         ];
-        if added + modified + removed + mtime_only == 0 {
+        if !manifest.is_compatible() {
+            lines.push(String::new());
+            lines.push(format!(
+                "Index format version {} is incompatible (expected {}). \
+                 Run `update` (repo={repo}) to rebuild it.",
+                manifest.format_version,
+                veles_core::persist::FORMAT_VERSION
+            ));
+        } else if added + modified + removed + mtime_only == 0 {
             lines.push(String::new());
             lines.push("Up to date.".to_string());
         } else if added + modified + removed == 0 {
@@ -1527,4 +1550,47 @@ fn format_results_unique_paths(results: &[veles_core::types::SearchResult]) -> S
         }
     }
     out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use veles_core::{VelesIndex, persist};
+
+    fn text(v: &Value) -> &str {
+        v["content"][0]["text"].as_str().unwrap()
+    }
+
+    #[tokio::test]
+    async fn update_replaces_incompatible_index() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn hello() {}\n").unwrap();
+        std::fs::write(dir.path().join("notes.md"), "# Notes\n").unwrap();
+        let model = veles_core::model::load_model(None).unwrap();
+        VelesIndex::from_path(dir.path(), Some(model.clone()), None, true)
+            .unwrap()
+            .save(dir.path())
+            .unwrap();
+        let mut manifest = persist::load_manifest(dir.path()).unwrap();
+        manifest.format_version = persist::FORMAT_VERSION - 1;
+        std::fs::write(
+            persist::index_dir_for(dir.path()).join("manifest.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let server = McpServer::new(model);
+        let args = json!({"repo": dir.path().to_str().unwrap()});
+        let status = server.handle_status(args.clone()).await.ok().unwrap();
+        assert!(text(&status).contains("incompatible"), "{}", text(&status));
+
+        let update = server.handle_update(args.clone()).await.ok().unwrap();
+        assert!(text(&update).contains("Rebuilt"), "{}", text(&update));
+        let manifest = persist::load_manifest(dir.path()).unwrap();
+        assert!(manifest.is_compatible());
+        assert!(manifest.files.contains_key("notes.md"), "text files kept");
+
+        let status = server.handle_status(args).await.ok().unwrap();
+        assert!(text(&status).contains("Up to date"), "{}", text(&status));
+    }
 }

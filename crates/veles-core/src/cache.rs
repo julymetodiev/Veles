@@ -197,11 +197,16 @@ impl IndexCache {
             // chunk count, and avoids re-embedding on every cold start.
             // Fall back to a fresh build if load fails (incompatible
             // format, missing sidecar files, ...).
+            let mut include_text_files = include_text_files;
             if persist::index_exists(path) {
                 match VelesIndex::load(path, model.clone()) {
                     Ok(idx) => return Ok(idx),
                     Err(_) => {
-                        // load failed — fall through to fresh build
+                        // Load failed: fall through to a fresh build that
+                        // keeps the text files the old index had.
+                        if let Ok(manifest) = persist::load_manifest(path) {
+                            include_text_files |= manifest.include_text_files;
+                        }
                     }
                 }
             }
