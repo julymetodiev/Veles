@@ -18,7 +18,7 @@ description = "Fast and accurate local code search for AI agents (Rust reimpleme
 
 [workspace.dependencies]
 # Core dependencies
-model2vec-rs = "0.1"
+model2vec-rs = "0.5"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -33,7 +33,9 @@ pub const INDEX_DIR_NAME: &str = ".veles";
 
 /// Bumped whenever the on-disk format changes incompatibly. Bumped to 2
 /// when symbols.bin was added — older indexes lack tree-sitter symbols.
-pub const FORMAT_VERSION: u32 = 2;
+/// Bumped to 3 with model2vec-rs 0.5: 0.1 misread the I64 token mapping of
+/// the default model, so older embeddings don't match newly encoded queries.
+pub const FORMAT_VERSION: u32 = 3;
 
 const MANIFEST_FILE: &str = "manifest.json";
 const CHUNKS_FILE: &str = "chunks.bin";
@@ -132,6 +134,12 @@ impl Manifest {
         }
     }
 
+    /// Whether this binary can load the index. When false, `load` refuses it
+    /// and the index has to be rebuilt.
+    pub fn is_compatible(&self) -> bool {
+        self.format_version == FORMAT_VERSION
+    }
+
     pub fn touch(&mut self) {
         self.indexed_at = now_secs();
     }
@@ -227,7 +235,7 @@ pub fn load(repo_root: &Path) -> Result<PersistedIndex> {
     }
 
     let manifest: Manifest = read_json(&dir.join(MANIFEST_FILE))?;
-    if manifest.format_version != FORMAT_VERSION {
+    if !manifest.is_compatible() {
         bail!(
             "Index format version {} is incompatible (expected {}). Run `veles index --force` to rebuild.",
             manifest.format_version,
@@ -543,6 +551,23 @@ mod tests {
         let m: Manifest = serde_json::from_str(json).unwrap();
         assert_eq!(m.files["src/lib.rs"].size, 100);
         assert!(m.files["src/lib.rs"].content_hash.is_none());
+    }
+
+    #[test]
+    fn load_rejects_older_format_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = index_dir_for(dir.path());
+        std::fs::create_dir_all(&index_dir).unwrap();
+        let mut m = Manifest::new("test-model", 64, false);
+        m.format_version = FORMAT_VERSION - 1;
+        std::fs::write(
+            index_dir.join(MANIFEST_FILE),
+            serde_json::to_string(&m).unwrap(),
+        )
+        .unwrap();
+
+        let err = load(dir.path()).err().expect("old format must not load");
+        assert!(err.to_string().contains("incompatible"), "{err}");
     }
 
     #[test]
