@@ -34,8 +34,8 @@ the same repo skip the re-index cost.
 | Tool           | Use it for                                                                                  |
 |----------------|---------------------------------------------------------------------------------------------|
 | `stats`        | What the index knows about a repo: file count, chunk count, model metadata, per-language breakdown. |
-| `status`       | Non-mutating drift check: compare the persisted `.veles/manifest.json` against current disk state. Distinguishes real content changes from bare `touch` (mtime drift with matching BLAKE3). |
-| `update`       | Incrementally refresh a local repo's `.veles/` index. Files whose BLAKE3 content hash changed get re-embedded; mtime drift on unchanged bytes is a manifest-only refresh (no embedding). |
+| `status`       | Non-mutating drift check: compare the persisted manifest in `.veles/` against current disk state. Distinguishes real content changes from bare `touch` (mtime drift with matching BLAKE3). |
+| `update`       | Incrementally refresh a local repo's `.veles/` index. Files whose BLAKE3 content hash changed get re-embedded; mtime drift on unchanged bytes is a manifest-only refresh (no embedding). The other tools pick up edits by themselves, in memory; `update` writes them to disk. |
 
 The `repo` argument (defaults to `.`) may be a local directory path **or** an `https://` git URL. Remote repos are shallow-cloned into a temp directory the first time they're searched, then cached in-process. `update`, `status`, and `read` are local-only — re-run `search` against an https:// URL to re-clone it.
 

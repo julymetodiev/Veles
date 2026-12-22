@@ -58,10 +58,14 @@ Veles stores an index under `<repo>/.veles/`. The directory holds:
 
 ```
 .veles/
-  manifest.json   ← model, dim, per-file (size, mtime, chunk_count)
-  chunks.bin      ← bincode-encoded Vec<Chunk>
-  bm25.bin        ← bincode-encoded BM25 inverted index
-  dense.bin       ← bincode-encoded dense matrix
+  CURRENT           ← number of the generation in use
+  writer.lock       ← held while an index is written
+  generations/<n>/  ← the current and the previous index
+    manifest.json   ← model, dim, per-file (size, mtime, chunk_count)
+    chunks.bin      ← bincode-encoded Vec<Chunk>
+    bm25.bin        ← bincode-encoded BM25 inverted index
+    dense.bin       ← bincode-encoded dense matrix
+    symbols.bin     ← bincode-encoded symbols
 ```
 
 Add `.veles/` to your `.gitignore`.

@@ -52,7 +52,7 @@ impl VelesIndex {
 
         let model = model.map_or_else(|| model::load_model(None), Ok)?;
         let exts = walker::filter_extensions(extensions.as_ref(), include_text_files);
-        let (chunks, symbols) = collect_chunks_and_symbols(&path, &path, &exts)?;
+        let (files, chunks, symbols) = collect_chunks_and_symbols(&path, &path, &exts)?;
 
         if chunks.is_empty() {
             bail!("No supported files found under {}", path.display());
@@ -64,6 +64,7 @@ impl VelesIndex {
         let manifest = Some(build_manifest(
             &path,
             model.name(),
+            &files,
             &chunks,
             &dense_index,
             include_text_files,
@@ -111,7 +112,7 @@ impl VelesIndex {
         let model = model.map_or_else(|| model::load_model(None), Ok)?;
         let resolved = tmp_path.canonicalize()?;
         let exts = walker::filter_extensions(None, include_text_files);
-        let (chunks, symbols) = collect_chunks_and_symbols(&resolved, &resolved, &exts)?;
+        let (_, chunks, symbols) = collect_chunks_and_symbols(&resolved, &resolved, &exts)?;
 
         if chunks.is_empty() {
             bail!("No supported files found in cloned repository");
@@ -641,7 +642,7 @@ impl VelesIndex {
 }
 
 /// Collect chunks **and tree-sitter symbols** for every file under `root`,
-/// storing paths relative to `display_root`.
+/// storing paths relative to `display_root`. Also returns the files walked.
 ///
 /// File reading, language inference, chunking, and symbol extraction run in
 /// parallel across files. Each file is read exactly once.
@@ -649,7 +650,7 @@ fn collect_chunks_and_symbols(
     root: &Path,
     display_root: &Path,
     extensions: &HashSet<String>,
-) -> Result<(Vec<Chunk>, Vec<Symbol>)> {
+) -> Result<(Vec<PathBuf>, Vec<Chunk>, Vec<Symbol>)> {
     let files: Vec<PathBuf> = walker::walk_files(root, extensions).collect();
 
     let per_file: Vec<(Vec<Chunk>, Vec<Symbol>)> = files
@@ -680,7 +681,7 @@ fn collect_chunks_and_symbols(
         chunks.extend(cs);
         symbols.extend(ss);
     }
-    Ok((chunks, symbols))
+    Ok((files, chunks, symbols))
 }
 
 /// Build BM25 and dense indexes from chunks.
@@ -736,6 +737,7 @@ fn build_bm25(chunks: &[Chunk]) -> Bm25Index {
 fn build_manifest(
     repo_root: &Path,
     model_name: &str,
+    files: &[PathBuf],
     chunks: &[Chunk],
     dense: &DenseIndex,
     include_text_files: bool,
@@ -749,10 +751,13 @@ fn build_manifest(
         *counts.entry(c.file_path.as_str()).or_default() += 1;
     }
 
-    for (rel, count) in counts {
-        let abs = repo_root.join(rel);
-        if let Ok(fp) = FileFingerprint::from_path(&abs, count) {
-            manifest.files.insert(rel.to_string(), fp);
+    // Files without chunks (empty ones) belong here too, otherwise the next
+    // update takes them for new files.
+    for abs in files {
+        let rel = abs.strip_prefix(repo_root).unwrap_or(abs).to_string_lossy();
+        let count = counts.get(rel.as_ref()).copied().unwrap_or(0);
+        if let Ok(fp) = FileFingerprint::from_path(abs, count) {
+            manifest.files.insert(rel.into_owned(), fp);
         }
     }
 

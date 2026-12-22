@@ -431,7 +431,7 @@ fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "status".into(),
-            description: "Non-mutating drift check: compare the persisted `.veles/manifest.json` against the current state of disk and report file counts (added / modified / removed). Useful before deciding whether to call `update`. Local repos only.".into(),
+            description: "Non-mutating drift check: compare the persisted manifest in `.veles/` against the current state of disk and report file counts (added / modified / removed). Useful before deciding whether to call `update`. Local repos only.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -618,7 +618,7 @@ impl McpServer {
 
         let index_arc = self
             .cache
-            .get_or_load(repo, false)
+            .get_fresh(repo, false)
             .await
             .map_err(|e| JsonRpcError {
                 code: -32000,
@@ -673,7 +673,7 @@ impl McpServer {
 
         let index_arc = self
             .cache
-            .get_or_load(repo, false)
+            .get_fresh(repo, false)
             .await
             .map_err(|e| JsonRpcError {
                 code: -32000,
@@ -720,7 +720,7 @@ impl McpServer {
 
         let index_arc = self
             .cache
-            .get_or_load(repo, false)
+            .get_fresh(repo, false)
             .await
             .map_err(|e| JsonRpcError {
                 code: -32000,
@@ -756,7 +756,7 @@ impl McpServer {
 
         let index_arc = self
             .cache
-            .get_or_load(repo, false)
+            .get_fresh(repo, false)
             .await
             .map_err(|e| JsonRpcError {
                 code: -32000,
@@ -879,7 +879,7 @@ impl McpServer {
 
         let index_arc = self
             .cache
-            .get_or_load(repo, false)
+            .get_fresh(repo, false)
             .await
             .map_err(|e| JsonRpcError {
                 code: -32000,
@@ -962,7 +962,7 @@ impl McpServer {
         // `get_or_load` rebuilds in memory when the on-disk format is
         // incompatible. Replace the old index here, otherwise every server
         // start pays for that rebuild again.
-        let replace_on_disk = on_disk.is_some_and(|m| !m.is_compatible());
+        let replace_on_disk = on_disk.as_ref().is_some_and(|m| !m.is_compatible());
 
         let index_arc = self
             .cache
@@ -990,6 +990,18 @@ impl McpServer {
             })?;
             format!(
                 "Rebuilt the index: the one on disk had an incompatible format ({} chunks). Persisted to {repo}/.veles.",
+                report.total_chunks
+            )
+        } else if report.is_noop()
+            && on_disk.map(|m| m.files) != index.manifest().map(|m| m.files.clone())
+        {
+            // Searches refresh the index in memory only.
+            index.save(&path_buf).map_err(|e| JsonRpcError {
+                code: -32000,
+                message: format!("save failed: {e}"),
+            })?;
+            format!(
+                "Index was already up to date in memory ({} chunks). Persisted to {repo}/.veles.",
                 report.total_chunks
             )
         } else if report.is_noop() {
@@ -1039,7 +1051,7 @@ impl McpServer {
 
         let index_arc = self
             .cache
-            .get_or_load(repo, false)
+            .get_fresh(repo, false)
             .await
             .map_err(|e| JsonRpcError {
                 code: -32000,
@@ -1115,7 +1127,7 @@ impl McpServer {
 
         let index_arc = self
             .cache
-            .get_or_load(repo, false)
+            .get_fresh(repo, false)
             .await
             .map_err(|e| JsonRpcError {
                 code: -32000,
@@ -1190,7 +1202,7 @@ impl McpServer {
 
         let index_arc = self
             .cache
-            .get_or_load(repo, false)
+            .get_fresh(repo, false)
             .await
             .map_err(|e| JsonRpcError {
                 code: -32000,
@@ -1355,7 +1367,7 @@ impl McpServer {
 
         if !veles_core::persist::index_exists(repo_path) {
             return Ok(json!({
-                "content": [{"type": "text", "text": format!("No index found at {}/.veles. Run `search` once to create it.", repo_path.display())}]
+                "content": [{"type": "text", "text": format!("No index found at {}/.veles. Run `update` to create it.", repo_path.display())}]
             }));
         }
 
@@ -1442,7 +1454,7 @@ impl McpServer {
 
         let index_arc = self
             .cache
-            .get_or_load(repo, false)
+            .get_fresh(repo, false)
             .await
             .map_err(|e| JsonRpcError {
                 code: -32000,
@@ -1601,7 +1613,7 @@ mod tests {
         let mut manifest = persist::load_manifest(dir.path()).unwrap();
         manifest.format_version = persist::FORMAT_VERSION - 1;
         std::fs::write(
-            persist::index_dir_for(dir.path()).join("manifest.json"),
+            persist::active_index_dir(dir.path()).join("manifest.json"),
             serde_json::to_string(&manifest).unwrap(),
         )
         .unwrap();
@@ -1619,6 +1631,25 @@ mod tests {
 
         let status = server.handle_status(args).await.ok().unwrap();
         assert!(text(&status).contains("Up to date"), "{}", text(&status));
+    }
+
+    #[tokio::test]
+    async fn search_sees_edits_and_update_persists_them() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn hello() {}\n").unwrap();
+        let server = McpServer::new(veles_core::model::load_model(None).unwrap());
+        let args = json!({"repo": dir.path().to_str().unwrap(), "name": "added_later"});
+        server.handle_update(args.clone()).await.ok().unwrap();
+
+        std::fs::write(dir.path().join("b.rs"), "fn added_later() {}\n").unwrap();
+        let defs = server.handle_defs(args.clone()).await.ok().unwrap();
+        assert!(text(&defs).contains("b.rs"), "{}", text(&defs));
+        let saved = || persist::load_manifest(dir.path()).unwrap().files.len();
+        assert_eq!(saved(), 1);
+
+        let update = server.handle_update(args).await.ok().unwrap();
+        assert!(text(&update).contains("Persisted"), "{}", text(&update));
+        assert_eq!(saved(), 2);
     }
 
     #[tokio::test]

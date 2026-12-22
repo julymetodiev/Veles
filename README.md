@@ -279,12 +279,17 @@ The persistent index lives under `<repo>/.veles/`:
 
 ```
 .veles/
-  manifest.json   # model, dim, per-file (size, mtime, chunk_count)
-  chunks.bin      # bincode Vec<Chunk>
-  bm25.bin        # bincode BM25 inverted index
-  dense.bin       # bincode dense matrix
-  symbols.bin     # bincode tree-sitter symbols
+  CURRENT           # number of the generation in use
+  writer.lock       # held while an index is written
+  generations/<n>/
+    manifest.json   # model, dim, per-file (size, mtime, chunk_count)
+    chunks.bin      # bincode Vec<Chunk>
+    bm25.bin        # bincode BM25 inverted index
+    dense.bin       # bincode dense matrix
+    symbols.bin     # bincode tree-sitter symbols
 ```
+
+Each save writes a new generation and then switches `CURRENT` to it, so an interrupted or concurrent save never leaves a broken index. The current and the previous generation are kept.
 
 `update` reuses embeddings of files whose `(size, mtime)` fingerprint hasn't changed, so refreshing after a small edit is near-instant on large repos.
 

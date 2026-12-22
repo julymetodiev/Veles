@@ -33,8 +33,9 @@
 //! workload (10-slot cache, ~tens of repos per session) this is fine.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Result, bail};
 use dashmap::DashMap;
@@ -57,6 +58,8 @@ struct CacheEntry {
     /// Monotonic counter snapshot of the last hit / miss touching this
     /// entry. Newer = larger. Updated lockfree via relaxed store.
     last_access: AtomicU64,
+    /// `get_fresh` skips the check for changed files until this moment.
+    next_check: Arc<Mutex<Option<Instant>>>,
 }
 
 /// Lockfree-ish process cache of loaded indexes.
@@ -108,6 +111,7 @@ impl IndexCache {
                 .or_insert_with(|| CacheEntry {
                     cell: Arc::new(OnceCell::new()),
                     last_access: AtomicU64::new(0),
+                    next_check: Arc::default(),
                 });
             entry.last_access.store(self.tick(), Ordering::Relaxed);
             entry.cell.clone()
@@ -131,6 +135,47 @@ impl IndexCache {
         }
 
         Ok(index.clone())
+    }
+
+    /// Like [`get_or_load`](Self::get_or_load), but first brings a local
+    /// index up to date with the files on disk.
+    ///
+    /// The changes stay in memory: writing a large index takes about as long
+    /// as updating it. A check that found nothing is not repeated for as long
+    /// as it took, so on huge repos checks take at most half of the time.
+    pub async fn get_fresh(
+        &self,
+        repo: &str,
+        include_text_files: bool,
+    ) -> Result<Arc<RwLock<VelesIndex>>> {
+        let index = self.get_or_load(repo, include_text_files).await?;
+        let next_check = match self.entries.get(repo) {
+            Some(entry) if Path::new(repo).is_dir() => entry.next_check.clone(),
+            _ => return Ok(index),
+        };
+        let is_due = || {
+            next_check
+                .lock()
+                .unwrap()
+                .is_none_or(|t| Instant::now() >= t)
+        };
+        if is_due() {
+            let mut guard = index.write().await;
+            // Another caller may have checked while we waited for the lock.
+            if is_due() {
+                let started = Instant::now();
+                let next = match guard.update_from_path(Path::new(repo)) {
+                    Ok(report) if report.is_noop() => Some(Instant::now() + started.elapsed()),
+                    Ok(_) => None,
+                    Err(e) => {
+                        tracing::warn!("could not refresh the index of {repo}: {e}");
+                        None
+                    }
+                };
+                *next_check.lock().unwrap() = next;
+            }
+        }
+        Ok(index)
     }
 
     /// Look up `repo` without building. Returns `Some` only if the
@@ -273,6 +318,33 @@ mod tests {
         assert!(cache.entries.contains_key(&paths[0]));
         assert!(cache.entries.contains_key(&paths[2]));
         assert!(!cache.entries.contains_key(&paths[1]));
+    }
+
+    #[tokio::test]
+    async fn get_fresh_sees_added_changed_and_removed_files() {
+        let cache = IndexCache::new(test_model());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn alpha() {}\n").unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+        // Wait out the pause after a check that found nothing.
+        let names = async || {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let index = cache.get_fresh(&repo, false).await.unwrap();
+            let index = index.read().await;
+            let mut names: Vec<_> = index.symbols().iter().map(|s| s.name.clone()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names().await, ["alpha"]);
+
+        std::fs::write(dir.path().join("b.rs"), "fn beta() {}\n").unwrap();
+        assert_eq!(names().await, ["alpha", "beta"]);
+        std::fs::write(dir.path().join("b.rs"), "fn gamma_ray() {}\n").unwrap();
+        assert_eq!(names().await, ["alpha", "gamma_ray"]);
+        std::fs::remove_file(dir.path().join("a.rs")).unwrap();
+        assert_eq!(names().await, ["gamma_ray"]);
+
+        assert!(!persist::index_dir_for(dir.path()).exists(), "memory only");
     }
 
     #[tokio::test]

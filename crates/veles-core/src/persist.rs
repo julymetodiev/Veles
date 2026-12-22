@@ -4,11 +4,20 @@
 //!
 //! ```text
 //! .veles/
-//!   manifest.json   - format version, model, per-file fingerprints
-//!   chunks.bin      - bincode Vec<Chunk>
-//!   bm25.bin        - bincode Bm25Index
-//!   dense.bin       - bincode DenseIndex
+//!   CURRENT           - number of the generation readers should use
+//!   writer.lock       - held while a generation is written
+//!   generations/<n>/
+//!     manifest.json   - format version, model, per-file fingerprints
+//!     chunks.bin      - bincode Vec<Chunk>
+//!     bm25.bin        - bincode Bm25Index
+//!     dense.bin       - bincode DenseIndex
+//!     symbols.bin     - bincode Vec<Symbol>
 //! ```
+//!
+//! A generation is never modified once `CURRENT` names it, so a reader never
+//! sees files of two saves mixed, even when a save is interrupted. The
+//! previous generation is kept for readers that are still loading it. Indexes
+//! from before generations have their files directly in `.veles/`.
 //!
 //! The manifest records a (size, mtime, chunk_count) fingerprint per file so
 //! `update` can detect added / removed / modified files without re-reading
@@ -16,6 +25,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -42,6 +52,9 @@ const CHUNKS_FILE: &str = "chunks.bin";
 const BM25_FILE: &str = "bm25.bin";
 const DENSE_FILE: &str = "dense.bin";
 const SYMBOLS_FILE: &str = "symbols.bin";
+const CURRENT_FILE: &str = "CURRENT";
+const LOCK_FILE: &str = "writer.lock";
+const GENERATIONS_DIR: &str = "generations";
 
 /// Cheap fingerprint for change detection.
 ///
@@ -157,9 +170,40 @@ pub fn index_dir_for(repo_root: &Path) -> PathBuf {
     repo_root.join(INDEX_DIR_NAME)
 }
 
+fn current_generation(repo_root: &Path) -> Option<u64> {
+    let current = index_dir_for(repo_root).join(CURRENT_FILE);
+    fs::read_to_string(current).ok()?.trim().parse().ok()
+}
+
+fn generation_dir(repo_root: &Path, generation: u64) -> PathBuf {
+    index_dir_for(repo_root)
+        .join(GENERATIONS_DIR)
+        .join(generation.to_string())
+}
+
+/// Directory holding the files of the current index.
+pub fn active_index_dir(repo_root: &Path) -> PathBuf {
+    match current_generation(repo_root) {
+        Some(generation) => generation_dir(repo_root, generation),
+        None => index_dir_for(repo_root),
+    }
+}
+
+/// Run `read` on the active index directory, again if a writer published a
+/// newer generation meanwhile and removed the one being read.
+fn read_active<T>(repo_root: &Path, read: impl Fn(&Path) -> Result<T>) -> Result<T> {
+    loop {
+        let dir = active_index_dir(repo_root);
+        let result = read(&dir);
+        if result.is_ok() || active_index_dir(repo_root) == dir {
+            return result;
+        }
+    }
+}
+
 /// Returns true if a saved index appears to exist at the given path.
 pub fn index_exists(repo_root: &Path) -> bool {
-    let dir = index_dir_for(repo_root);
+    let dir = active_index_dir(repo_root);
     dir.join(MANIFEST_FILE).is_file()
         && dir.join(CHUNKS_FILE).is_file()
         && dir.join(BM25_FILE).is_file()
@@ -176,11 +220,10 @@ pub struct PersistedIndex {
     pub symbols: Vec<Symbol>,
 }
 
-/// Write all index artefacts to `<repo_root>/.veles/`.
+/// Write all index artefacts to a new generation under `<repo_root>/.veles/`
+/// and make it the current one. Waits for a save by another process.
 ///
-/// Manifest goes first synchronously so a partial-failure left-over
-/// has the freshest pointer to "what was meant to be saved". The four
-/// bincode artefacts are then written in parallel via `rayon::join`
+/// The four bincode artefacts are then written in parallel via `rayon::join`
 /// nested 2×2 (§5.7 of the perf plan) — modern filesystems handle
 /// concurrent same-dir creates fine, and the per-file `BufWriter` +
 /// bincode encode work in CPU dominate I/O for large indexes.
@@ -196,8 +239,15 @@ pub fn save(
     dense: &DenseIndex,
     symbols: &[Symbol],
 ) -> Result<()> {
-    let dir = index_dir_for(repo_root);
-    fs::create_dir_all(&dir).with_context(|| format!("create index dir {}", dir.display()))?;
+    let index_dir = index_dir_for(repo_root);
+    fs::create_dir_all(&index_dir)
+        .with_context(|| format!("create index dir {}", index_dir.display()))?;
+    let _lock = lock_for_writing(&index_dir)?;
+
+    let previous = current_generation(repo_root);
+    let generation = generations(&index_dir).into_iter().max().unwrap_or(0) + 1;
+    let dir = generation_dir(repo_root, generation);
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
 
     write_json(&dir.join(MANIFEST_FILE), manifest)?;
 
@@ -224,12 +274,68 @@ pub fn save(
     r2?;
     r3?;
     r4?;
+    sync_dir(&dir);
+
+    let tmp = index_dir.join("CURRENT.tmp");
+    write_synced(&tmp, |w| Ok(writeln!(w, "{generation}")?))?;
+    fs::rename(&tmp, index_dir.join(CURRENT_FILE))
+        .with_context(|| format!("publish generation {generation}"))?;
+    sync_dir(&index_dir);
+
+    remove_unused(&index_dir, generation, previous);
     Ok(())
+}
+
+/// Take the exclusive writer lock, waiting for its holder. The OS releases it
+/// when the file is closed, so a crashed writer never leaves it locked.
+fn lock_for_writing(index_dir: &Path) -> Result<fs::File> {
+    let path = index_dir.join(LOCK_FILE);
+    let file = fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
+    match file.lock() {
+        // Some network filesystems have no locks; saving there still works.
+        Err(e) if e.kind() != std::io::ErrorKind::Unsupported => {
+            Err(e).with_context(|| format!("lock {}", path.display()))
+        }
+        _ => Ok(file),
+    }
+}
+
+/// Numbers of all generations on disk, published or not.
+fn generations(index_dir: &Path) -> Vec<u64> {
+    fs::read_dir(index_dir.join(GENERATIONS_DIR))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
+/// Remove every generation but `current` and `previous`, and the files of an
+/// index from before generations. Best effort: leftovers are harmless and the
+/// next save tries again.
+fn remove_unused(index_dir: &Path, current: u64, previous: Option<u64>) {
+    for generation in generations(index_dir) {
+        if generation != current && Some(generation) != previous {
+            let dir = index_dir.join(GENERATIONS_DIR).join(generation.to_string());
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+    for file in [
+        MANIFEST_FILE,
+        CHUNKS_FILE,
+        BM25_FILE,
+        DENSE_FILE,
+        SYMBOLS_FILE,
+    ] {
+        let _ = fs::remove_file(index_dir.join(file));
+    }
 }
 
 /// Load all index artefacts from `<repo_root>/.veles/`.
 pub fn load(repo_root: &Path) -> Result<PersistedIndex> {
-    let dir = index_dir_for(repo_root);
+    read_active(repo_root, load_from)
+}
+
+fn load_from(dir: &Path) -> Result<PersistedIndex> {
     if !dir.is_dir() {
         bail!("No index found at {}", dir.display());
     }
@@ -263,8 +369,7 @@ pub fn load(repo_root: &Path) -> Result<PersistedIndex> {
 
 /// Read just the manifest (cheap — used by `status` and to check compatibility).
 pub fn load_manifest(repo_root: &Path) -> Result<Manifest> {
-    let dir = index_dir_for(repo_root);
-    read_json(&dir.join(MANIFEST_FILE))
+    read_active(repo_root, |dir| read_json(&dir.join(MANIFEST_FILE)))
 }
 
 /// Remove the on-disk index directory if it exists.
@@ -278,9 +383,29 @@ pub fn clean(repo_root: &Path) -> Result<bool> {
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    write_synced(path, |w| {
+        serde_json::to_writer_pretty(w, value).with_context(|| format!("write {}", path.display()))
+    })
+}
+
+/// Create `path` and flush its contents to disk before returning.
+fn write_synced(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<fs::File>) -> Result<()>,
+) -> Result<()> {
     let f = fs::File::create(path).with_context(|| format!("create {}", path.display()))?;
-    serde_json::to_writer_pretty(f, value).with_context(|| format!("write {}", path.display()))?;
-    Ok(())
+    let mut w = std::io::BufWriter::new(f);
+    write(&mut w)?;
+    w.into_inner()
+        .map_err(|e| e.into_error())
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("flush {}", path.display()))
+}
+
+/// Make new directory entries durable. Not every platform can open a
+/// directory for this, so it is best effort.
+fn sync_dir(dir: &Path) {
+    let _ = fs::File::open(dir).and_then(|d| d.sync_all());
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
@@ -291,10 +416,9 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
 }
 
 fn write_bincode<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let f = fs::File::create(path).with_context(|| format!("create {}", path.display()))?;
-    let mut w = std::io::BufWriter::new(f);
-    bincode::serialize_into(&mut w, value).with_context(|| format!("encode {}", path.display()))?;
-    Ok(())
+    write_synced(path, |w| {
+        bincode::serialize_into(w, value).with_context(|| format!("encode {}", path.display()))
+    })
 }
 
 fn read_bincode<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
@@ -551,6 +675,67 @@ mod tests {
         let m: Manifest = serde_json::from_str(json).unwrap();
         assert_eq!(m.files["src/lib.rs"].size, 100);
         assert!(m.files["src/lib.rs"].content_hash.is_none());
+    }
+
+    fn save_empty(root: &Path, model_name: &str) {
+        let manifest = Manifest::new(model_name, 0, false);
+        save(
+            root,
+            &manifest,
+            &[],
+            &Bm25Index::new(&[]),
+            &DenseIndex::new(Vec::new()),
+            &[],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn save_keeps_current_and_previous_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = index_dir_for(dir.path());
+        std::fs::create_dir_all(&index_dir).unwrap();
+        std::fs::write(index_dir.join(CHUNKS_FILE), b"from before generations").unwrap();
+
+        for name in ["a", "b", "c", "d"] {
+            save_empty(dir.path(), name);
+        }
+        let mut kept = generations(&index_dir);
+        kept.sort();
+        assert_eq!(kept, [3, 4]);
+        assert_eq!(load(dir.path()).unwrap().manifest.model_name, "d");
+        assert!(!index_dir.join(CHUNKS_FILE).exists());
+    }
+
+    #[test]
+    fn interrupted_save_leaves_the_index_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        save_empty(dir.path(), "good");
+        let torn = generation_dir(dir.path(), 2);
+        std::fs::create_dir_all(&torn).unwrap();
+        std::fs::write(torn.join(MANIFEST_FILE), b"{\"half").unwrap();
+
+        assert_eq!(load(dir.path()).unwrap().manifest.model_name, "good");
+        save_empty(dir.path(), "next");
+        assert_eq!(load(dir.path()).unwrap().manifest.model_name, "next");
+        assert!(!torn.exists());
+    }
+
+    #[test]
+    fn concurrent_saves_and_loads_never_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        save_empty(dir.path(), "first");
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| (0..10).for_each(|_| save_empty(dir.path(), "writer")));
+                s.spawn(|| {
+                    (0..200).for_each(|_| {
+                        load(dir.path()).unwrap();
+                    })
+                });
+            }
+        });
+        assert_eq!(generations(&index_dir_for(dir.path())).len(), 2);
     }
 
     #[test]
