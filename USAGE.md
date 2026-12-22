@@ -72,7 +72,8 @@ Add `.veles/` to your `.gitignore`.
 
 ### Keep files out of the index
 
-Veles skips what `.gitignore` excludes. To leave out more, such as migrations
+Veles skips what `.gitignore` excludes, hidden files, `node_modules`,
+`__pycache__` and Python virtual environments. To leave out more, such as migrations
 or bundled assets, list it in a `.velesignore` file with the same syntax:
 
 ```gitignore

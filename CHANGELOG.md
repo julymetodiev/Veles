@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `node_modules`, `__pycache__` and Python virtual environments are no longer indexed when `.gitignore` doesn't list them. The next `update` removes them from existing indexes.
+
 ## 0.7.1
 
 The first release after 0.6.0; 0.7.0 was tagged but never published.

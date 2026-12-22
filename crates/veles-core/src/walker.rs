@@ -309,29 +309,18 @@ pub static FILE_TYPES: &[(&str, FileType)] = &[
     ),
 ];
 
-/// Default ignored directory names.
-pub static DEFAULT_IGNORED_DIRS: &[&str] = &[
-    ".git",
-    ".hg",
-    ".svn",
-    "__pycache__",
-    "node_modules",
-    ".venv",
-    "venv",
-    ".tox",
-    ".mypy_cache",
-    ".pytest_cache",
-    ".ruff_cache",
-    ".cache",
-    ".veles",
-    "dist",
-    "build",
-    ".eggs",
-    "target",
-    ".cargo",
-    ".next",
-    ".nuxt",
-];
+/// Directories never indexed, even when no ignore file lists them. Hidden
+/// ones, such as `.git` and `.venv`, are skipped anyway.
+pub static DEFAULT_IGNORED_DIRS: &[&str] = &["__pycache__", "node_modules"];
+
+/// Whether `dir` holds installed dependencies or caches, not the user's code.
+fn is_dependency_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| DEFAULT_IGNORED_DIRS.contains(&name))
+        // A Python virtual environment, whatever it is called.
+        || dir.join("pyvenv.cfg").is_file()
+}
 
 /// Lookup table from extension (without dot, lowercased) to language.
 static EXT_LANG_MAP: LazyLock<AHashMap<&'static str, &'static str>> = LazyLock::new(|| {
@@ -409,7 +398,8 @@ const MAX_FILE_BYTES: u64 = 1_000_000;
 /// Walk files under `root` matching the given extensions.
 ///
 /// Uses the `ignore` crate which automatically respects `.gitignore` files,
-/// also respects `.velesignore` files, which win over `.gitignore`, and skips hidden files and common ignored directories.
+/// also respects `.velesignore` files, which win over `.gitignore`, and skips
+/// hidden files and dependency directories. `root` itself is always walked.
 pub fn walk_files<'a>(
     root: &'a Path,
     extensions: &'a HashSet<String>,
@@ -421,6 +411,10 @@ pub fn walk_files<'a>(
         .git_global(true) // respect global gitignore
         .git_exclude(true) // respect .git/info/exclude
         .add_custom_ignore_filename(IGNORE_FILE_NAME)
+        .filter_entry(|entry| {
+            let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+            entry.depth() == 0 || !is_dir || !is_dependency_dir(entry.path())
+        })
         .build()
         .filter_map(move |entry| {
             let entry = entry.ok()?;
@@ -491,6 +485,40 @@ mod tests {
         assert!(exts.contains(".rs"));
         assert!(exts.contains(".md"));
         assert!(exts.contains(".json"));
+    }
+
+    #[test]
+    fn dependency_dirs_are_skipped_unless_they_are_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for file in [
+            "app.py",
+            "node_modules/lib/index.js",
+            "web/node_modules/lib/index.js",
+            "web/__pycache__/x.py",
+            ".venv/lib/a.py",
+            "env/pyvenv.cfg",
+            "env/lib/a.py",
+            // Named like an environment, but it is code.
+            "venv/create.py",
+            "node_modules.py",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x = 1\n").unwrap();
+        }
+        let exts = filter_extensions(None, false);
+        let walk = |root: &Path| {
+            let mut found: Vec<_> = walk_files(root, &exts)
+                .map(|p| p.strip_prefix(root).unwrap().to_path_buf())
+                .collect();
+            found.sort();
+            found
+        };
+        let expected = ["app.py", "node_modules.py", "venv/create.py"];
+        assert_eq!(walk(root), expected.map(PathBuf::from));
+        let inside = walk(&root.join("node_modules"));
+        assert_eq!(inside, [PathBuf::from("lib/index.js")]);
     }
 
     #[test]
