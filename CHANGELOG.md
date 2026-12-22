@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.7.2
+
+Existing 0.7.1 indexes keep working.
 
 ### Changed
 
