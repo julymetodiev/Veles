@@ -357,7 +357,20 @@ veles search "функция обработка" . --multilingual
 ```
 
 The flag must match between `index` / `update` and `search` — the model
-choice is recorded in the manifest.
+choice is recorded in the manifest. With another model, `update` refuses the
+index, and `search` warns and builds one in memory.
+
+### Choosing another model
+
+Set `VELES_MODEL` to a HuggingFace ID or a local path to replace the default
+model. It also applies to `serve-mcp` and `serve-grpc`, which take no model
+flag; `--multilingual` wins over it.
+
+```sh
+export VELES_MODEL=minishlab/potion-multilingual-128M
+veles index . --force
+veles serve-mcp
+```
 
 ## Recipes
 

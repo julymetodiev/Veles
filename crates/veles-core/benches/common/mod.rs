@@ -10,16 +10,16 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use model2vec_rs::model::StaticModel;
 use tempfile::TempDir;
 use veles_core::VelesIndex;
 use veles_core::model;
+use veles_core::model::Model;
 
 /// Load the default embedding model once per process. Bench binaries are
 /// separate processes, so this fires once per `cargo bench` invocation
 /// of each binary.
-pub fn shared_model() -> &'static StaticModel {
-    static MODEL: OnceLock<StaticModel> = OnceLock::new();
+pub fn shared_model() -> &'static Model {
+    static MODEL: OnceLock<Model> = OnceLock::new();
     MODEL.get_or_init(|| {
         model::load_model(None).expect("model load — first run downloads ~64MB from HuggingFace")
     })
