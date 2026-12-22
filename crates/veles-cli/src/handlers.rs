@@ -264,7 +264,19 @@ pub fn handle_status(path: String) -> Result<()> {
     println!("  modified         : {modified}");
     println!("  removed          : {removed}");
     println!("  mtime-only       : {mtime_only}");
-    if added + modified + removed + mtime_only == 0 {
+    if !manifest.is_compatible() {
+        let text_flag = if manifest.include_text_files {
+            " --include-text-files"
+        } else {
+            ""
+        };
+        println!(
+            "\nIndex format version {} is incompatible (expected {}). \
+             Run `veles index {path} --force{text_flag}` to rebuild.",
+            manifest.format_version,
+            persist::FORMAT_VERSION
+        );
+    } else if added + modified + removed + mtime_only == 0 {
         println!("\nUp to date.");
     } else if added + modified + removed == 0 {
         println!(
