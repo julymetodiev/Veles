@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.7.0
+## 0.7.1
+
+The first release after 0.6.0; 0.7.0 was tagged but never published.
 
 **Upgrade note:** indexes built by earlier versions can't be used any more. Rebuild each one with `veles index . --force`, or call the MCP `update` tool.
 
@@ -12,6 +14,7 @@
 
 ### Added
 
+- `.velesignore` files, in gitignore syntax, keep paths out of the index on top of `.gitignore`. (#17)
 - MCP tools see edited, added and deleted files without a call to `update`. `update` still writes the changes to disk.
 - `VELES_MODEL` sets the default model, also for `serve-mcp` and `serve-grpc`. (#20)
 - `--include-text-files` also indexes `.txt`, `.text`, `.markdown`, `.rst`, `.jsonl` and `.ndjson`. (#16)

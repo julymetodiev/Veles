@@ -67,7 +67,7 @@ gh release download --repo julymetodiev/Veles --pattern '*linux-gnu*'   # or bro
 #   https://github.com/julymetodiev/Veles/releases/latest
 
 # Verify (optional)
-veles --version    # → veles 0.7.0
+veles --version    # → veles 0.7.1
 ```
 
 See **[INSTALL.md](INSTALL.md)** for SHA-256 verification and other
