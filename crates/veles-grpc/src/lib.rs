@@ -10,6 +10,9 @@
 //! - `FindRelated` — semantically similar chunks for a `(file, line)`.
 //! - `GetStats` — index size and per-language counts.
 //!
+//! Every RPC first brings the index of a local repo up to date with the
+//! files on disk. The changes stay in memory; `veles update` saves them.
+//!
 //! The on-the-wire schema lives in `proto/veles.proto`. Generated
 //! types are re-exported under [`proto`].
 //!
@@ -106,7 +109,7 @@ impl VelesService for VelesServiceImpl {
         let req = request.into_inner();
         let arc = self
             .cache
-            .get_or_load(&req.repo, req.include_text_files)
+            .get_fresh(&req.repo, req.include_text_files)
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
         let index = arc.read().await;
@@ -126,7 +129,7 @@ impl VelesService for VelesServiceImpl {
 
         let arc = self
             .cache
-            .get_or_load(&req.repo, req.include_text_files)
+            .get_fresh(&req.repo, req.include_text_files)
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
         let index = arc.read().await;
@@ -162,7 +165,7 @@ impl VelesService for VelesServiceImpl {
 
         let arc = self
             .cache
-            .get_or_load(&req.repo, req.include_text_files)
+            .get_fresh(&req.repo, req.include_text_files)
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
         let index = arc.read().await;
@@ -188,10 +191,14 @@ impl VelesService for VelesServiceImpl {
         let req = request.into_inner();
         // Peek-only: preserves the previous "Repo not indexed" semantic
         // for clients that explicitly bootstrap via `Index` first.
+        if self.cache.peek(&req.repo).is_none() {
+            return Err(Status::not_found(format!("Repo not indexed: {}", req.repo)));
+        }
         let arc = self
             .cache
-            .peek(&req.repo)
-            .ok_or_else(|| Status::not_found(format!("Repo not indexed: {}", req.repo)))?;
+            .get_fresh(&req.repo, false)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
         let index = arc.read().await;
 
         let stats = index.stats();
@@ -214,4 +221,68 @@ pub async fn serve(addr: &str, model: veles_core::model::Model) -> anyhow::Resul
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn every_rpc_sees_edited_files() {
+        let model = veles_core::model::load_model(None).unwrap();
+        let service = VelesServiceImpl::new(model);
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+        // Add a file, then wait out the pause after a check that found nothing.
+        let add = async |name: &str, text: &str| {
+            std::fs::write(dir.path().join(name), text).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        };
+        let stats = async || {
+            let repo = repo.clone();
+            let request = Request::new(GetStatsRequest { repo });
+            service.get_stats(request).await
+        };
+        let files = |stats: Option<proto::IndexStats>| stats.unwrap().indexed_files;
+
+        add("a.rs", "fn alpha() {}\n").await;
+        let missing = stats().await.unwrap_err();
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+
+        let index = async || {
+            let request = IndexRequest {
+                repo: repo.clone(),
+                ..Default::default()
+            };
+            let response = service.index(Request::new(request)).await.unwrap();
+            files(response.into_inner().stats)
+        };
+        assert_eq!(index().await, 1);
+        add("b.rs", "fn beta() {}\n").await;
+        assert_eq!(index().await, 2);
+
+        add("c.rs", "fn gamma() {}\n").await;
+        assert_eq!(files(stats().await.unwrap().into_inner().stats), 3);
+
+        add("d.rs", "fn delta() {}\n").await;
+        let request = SearchRequest {
+            repo: repo.clone(),
+            query: "delta".into(),
+            mode: "bm25".into(),
+            ..Default::default()
+        };
+        let found = service.search(Request::new(request)).await.unwrap();
+        let found = found.into_inner().results;
+        assert_eq!(found[0].chunk.as_ref().unwrap().file_path, "d.rs");
+
+        add("e.rs", "fn epsilon() {}\n").await;
+        let request = FindRelatedRequest {
+            repo: repo.clone(),
+            file_path: "e.rs".into(),
+            line: 1,
+            ..Default::default()
+        };
+        let related = service.find_related(Request::new(request)).await.unwrap();
+        assert!(!related.into_inner().results.is_empty());
+    }
 }

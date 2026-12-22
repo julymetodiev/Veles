@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The gRPC server picks up edited, added and removed files by itself, as the MCP server does. Before, it kept answering from the index it had loaded until it was restarted.
+
 ## 0.7.2
 
 Existing 0.7.1 indexes keep working.

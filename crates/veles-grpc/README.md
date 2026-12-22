@@ -21,6 +21,9 @@ instances so repeat calls against the same repo skip the re-index cost.
 | `FindRelated` | Semantically similar chunks for a `(file, line)` pair.            |
 | `GetStats`    | Index size and per-language counts.                               |
 
+Every RPC picks up edits to a local repo by itself, in memory;
+`veles update` writes them to disk.
+
 The wire schema lives at
 [`proto/veles.proto`](https://github.com/julymetodiev/Veles/blob/main/crates/veles-grpc/proto/veles.proto).
 Generated types are re-exported under [`veles_grpc::proto`](https://docs.rs/veles-grpc/latest/veles_grpc/proto/).
