@@ -70,6 +70,22 @@ Veles stores an index under `<repo>/.veles/`. The directory holds:
 
 Add `.veles/` to your `.gitignore`.
 
+### Keep files out of the index
+
+Veles skips what `.gitignore` excludes. To leave out more, such as migrations
+or bundled assets, list it in a `.velesignore` file with the same syntax:
+
+```gitignore
+migrations/
+/web/assets/
+# index this although .gitignore excludes it
+!/generated/
+```
+
+It works in any directory, applies to every command and to the MCP server, and
+wins over `.gitignore`. After editing it, run `veles update .`; the MCP server
+picks up the change by itself.
+
 ### Build / rebuild
 
 ```sh

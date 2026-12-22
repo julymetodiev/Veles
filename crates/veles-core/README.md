@@ -98,7 +98,7 @@ eprintln!("{} added, {} modified, {} removed, {} mtime-only",
 | `ranking`    | Definition boosts, file-saturation decay, path penalties.  |
 | `symbols`    | Tree-sitter symbols for Rust, Python, JavaScript, TypeScript, Go. |
 | `persist`    | On-disk format under `.veles/` (manifest + bincode).       |
-| `walker`     | `.gitignore`-aware file walker.                            |
+| `walker`     | File walker that respects `.gitignore` and `.velesignore`. |
 | `model`      | model2vec-rs loader (default + multilingual).              |
 
 ## See also

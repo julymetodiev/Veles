@@ -31,6 +31,7 @@ Originally inspired by [Semble](https://github.com/MinishLab/semble) — Veles s
 
 ## Features
 
+- **`.velesignore`** — keep files out of the index beyond `.gitignore`, with the same syntax.
 - **Persistent index** under `<repo>/.veles/` — searches reuse the cache and finish in tens of milliseconds. Incremental `update` keeps embeddings of unchanged files.
 - **Hybrid search** with Reciprocal Rank Fusion (RRF) blending BM25 and semantic scores
 - **Tree-sitter symbol commands** — `symbols` / `defs` / `refs` for Rust, Python, JavaScript, TypeScript, Go

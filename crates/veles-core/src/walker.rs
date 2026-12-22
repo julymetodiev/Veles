@@ -399,13 +399,17 @@ pub fn filter_extensions(
     }
 }
 
+/// Name of the files that list, in gitignore syntax, what to keep out of the
+/// index on top of `.gitignore`.
+pub const IGNORE_FILE_NAME: &str = ".velesignore";
+
 /// Maximum file size to read and index (1 MB).
 const MAX_FILE_BYTES: u64 = 1_000_000;
 
 /// Walk files under `root` matching the given extensions.
 ///
 /// Uses the `ignore` crate which automatically respects `.gitignore` files,
-/// and skips hidden files and common ignored directories.
+/// also respects `.velesignore` files, which win over `.gitignore`, and skips hidden files and common ignored directories.
 pub fn walk_files<'a>(
     root: &'a Path,
     extensions: &'a HashSet<String>,
@@ -416,6 +420,7 @@ pub fn walk_files<'a>(
         .git_ignore(true) // respect .gitignore
         .git_global(true) // respect global gitignore
         .git_exclude(true) // respect .git/info/exclude
+        .add_custom_ignore_filename(IGNORE_FILE_NAME)
         .build()
         .filter_map(move |entry| {
             let entry = entry.ok()?;
@@ -486,5 +491,41 @@ mod tests {
         assert!(exts.contains(".rs"));
         assert!(exts.contains(".md"));
         assert!(exts.contains(".json"));
+    }
+
+    #[test]
+    fn velesignore_excludes_and_wins_over_gitignore() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for file in [
+            "app.rs",
+            "migrations/m1.rs",
+            "sub/migrations/m2.rs",
+            "web/assets/a.rs",
+            "generated/api.rs",
+            "nested/keep.rs",
+            "nested/drop.rs",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "fn f() {}\n").unwrap();
+        }
+        // `.gitignore` only counts inside a git repository.
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join(".gitignore"), "/generated/\n").unwrap();
+        std::fs::write(
+            root.join(IGNORE_FILE_NAME),
+            "# comment\nmigrations/\n/web/assets\n!/generated/\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("nested").join(IGNORE_FILE_NAME), "drop.rs\n").unwrap();
+
+        let exts = filter_extensions(None, false);
+        let mut found: Vec<_> = walk_files(root, &exts)
+            .map(|p| p.strip_prefix(root).unwrap().to_path_buf())
+            .collect();
+        found.sort();
+        let expected = ["app.rs", "generated/api.rs", "nested/keep.rs"];
+        assert_eq!(found, expected.map(PathBuf::from));
     }
 }
