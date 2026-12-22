@@ -2,6 +2,7 @@
 
 use std::ops::Deref;
 use std::path::Path;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 pub use model2vec_rs::model::StaticModel;
@@ -56,6 +57,10 @@ impl Deref for Model {
 pub fn load_model(model_path: Option<&str>) -> Result<Model> {
     let env_model = std::env::var(MODEL_ENV).ok();
     let path = pick_model(model_path, env_model.as_deref());
+    // One at a time: when a model isn't downloaded yet, hf-hub fails every
+    // parallel load that can't get its download lock within a few seconds.
+    static LOADING: Mutex<()> = Mutex::new(());
+    let _loading = LOADING.lock().unwrap_or_else(|e| e.into_inner());
     let inner = StaticModel::from_pretrained(path, None, None, None)
         .with_context(|| format!("failed to load model `{path}`"))?;
     // A local model has to keep its name whatever directory veles runs from.
