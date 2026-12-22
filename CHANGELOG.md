@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Updating an index after an edit no longer rebuilds the keyword index from scratch, so the first search after an edit is much faster on large repos.
+
 ### Fixed
 
 - `node_modules`, `__pycache__` and Python virtual environments are no longer indexed when `.gitignore` doesn't list them. The next `update` removes them from existing indexes.

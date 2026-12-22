@@ -61,27 +61,18 @@ impl Bm25Index {
         // avoiding the per-token clone the previous implementation paid.
         let per_doc: Vec<(AHashMap<&str, u32>, u32)> = tokenized_docs
             .par_iter()
-            .map(|doc_tokens| {
-                let mut local: AHashMap<&str, u32> =
-                    AHashMap::with_capacity(doc_tokens.len().min(64));
-                for tok in doc_tokens {
-                    *local.entry(tok.as_str()).or_insert(0) += 1;
-                }
-                let dl = doc_tokens.len() as u32;
-                (local, dl)
-            })
+            .map(|doc_tokens| (term_counts(doc_tokens), doc_tokens.len() as u32))
             .collect();
 
         // Step 2: build the global vocab from the per-doc maps.
         // Single-threaded (cheap relative to parallel chunking) and lets us assign stable ids.
         let mut vocab: AHashMap<String, u32> = AHashMap::with_capacity(per_doc.len() * 4);
-        let mut df: Vec<u32> = Vec::new();
+        let mut n_terms = 0;
         for (local, _) in &per_doc {
             for term in local.keys() {
                 if !vocab.contains_key(*term) {
-                    let id = df.len() as u32;
-                    vocab.insert((*term).to_string(), id);
-                    df.push(0);
+                    vocab.insert((*term).to_string(), n_terms as u32);
+                    n_terms += 1;
                 }
             }
         }
@@ -89,7 +80,6 @@ impl Bm25Index {
         // Step 3: build postings lists.
         // For each (doc, term, tf) we push to postings[term_id]. Postings are appended
         // in increasing doc order naturally, so they remain sorted.
-        let n_terms = df.len();
         let mut postings: Vec<Vec<Posting>> = vec![Vec::new(); n_terms];
         let mut doc_lengths: Vec<u32> = Vec::with_capacity(num_docs);
 
@@ -101,30 +91,102 @@ impl Bm25Index {
                     doc: doc_id as u32,
                     tf: *tf,
                 });
-                df[id as usize] += 1;
             }
         }
 
-        // Step 4: compute IDF per term.
-        let total_len: u64 = doc_lengths.iter().map(|&l| l as u64).sum();
-        let avg_dl = total_len as f64 / num_docs as f64;
-        let n = num_docs as f64;
-        let idf: Vec<f64> = df
-            .iter()
-            .map(|&dfv| {
-                let dfv = dfv as f64;
-                ((n - dfv + 0.5) / (dfv + 0.5) + 1.0).ln()
-            })
-            .collect();
-
-        Self {
+        // Step 4: compute the corpus statistics, IDF per term among them.
+        let mut index = Self {
             num_docs,
-            avg_dl,
+            avg_dl: 0.0,
             vocab,
-            idf,
+            idf: Vec::new(),
             postings,
             doc_lengths,
+        };
+        index.refresh_statistics();
+        index
+    }
+
+    /// Keep only the documents in `keep`, in that order, and append
+    /// `new_docs` after them. Scores come out the same as from
+    /// [`new`](Self::new) over the resulting documents, without tokenizing
+    /// the kept ones again.
+    ///
+    /// `keep` must be sorted ascending, like the argument of
+    /// `DenseIndex::compact_and_extend`. Terms that no document contains any
+    /// more stay in the vocabulary with an empty postings list.
+    pub fn compact_and_extend(&mut self, keep: &[usize], new_docs: &[Vec<String>]) {
+        debug_assert!(
+            keep.windows(2).all(|w| w[0] < w[1]),
+            "keep must be sorted ascending and unique"
+        );
+        const REMOVED: u32 = u32::MAX;
+
+        // Documents before the first removed one keep their id.
+        let unmoved = keep
+            .iter()
+            .enumerate()
+            .take_while(|(new, old)| new == *old)
+            .count();
+        let mut new_ids = vec![REMOVED; self.num_docs];
+        for (new, &old) in keep.iter().enumerate() {
+            new_ids[old] = new as u32;
         }
+        self.postings
+            .par_iter_mut()
+            .with_min_len(1024)
+            .for_each(|list| {
+                let start = list.partition_point(|p| (p.doc as usize) < unmoved);
+                let mut end = start;
+                for i in start..list.len() {
+                    let Posting { doc, tf } = list[i];
+                    let doc = new_ids[doc as usize];
+                    if doc != REMOVED {
+                        list[end] = Posting { doc, tf };
+                        end += 1;
+                    }
+                }
+                list.truncate(end);
+            });
+        for (new, &old) in keep.iter().enumerate().skip(unmoved) {
+            self.doc_lengths[new] = self.doc_lengths[old];
+        }
+        self.doc_lengths.truncate(keep.len());
+
+        for tokens in new_docs {
+            let doc = self.doc_lengths.len() as u32;
+            for (term, tf) in term_counts(tokens) {
+                let id = match self.vocab.get(term) {
+                    Some(&id) => id,
+                    None => {
+                        let id = self.postings.len() as u32;
+                        self.vocab.insert(term.to_string(), id);
+                        self.postings.push(Vec::new());
+                        id
+                    }
+                };
+                self.postings[id as usize].push(Posting { doc, tf });
+            }
+            self.doc_lengths.push(tokens.len() as u32);
+        }
+        self.refresh_statistics();
+    }
+
+    /// Recompute what depends on the whole corpus: document count, average
+    /// length and IDF.
+    fn refresh_statistics(&mut self) {
+        self.num_docs = self.doc_lengths.len();
+        let total_len: u64 = self.doc_lengths.iter().map(|&l| l as u64).sum();
+        self.avg_dl = total_len as f64 / self.num_docs.max(1) as f64;
+        let n = self.num_docs as f64;
+        self.idf = self
+            .postings
+            .iter()
+            .map(|list| {
+                let df = list.len() as f64;
+                ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
+            })
+            .collect();
     }
 
     /// Sparse BM25 scoring core. Returns `(doc_id, score)` for every
@@ -284,6 +346,15 @@ impl Bm25Index {
     }
 }
 
+/// How often each term occurs in a document.
+fn term_counts(tokens: &[String]) -> AHashMap<&str, u32> {
+    let mut counts = AHashMap::with_capacity(tokens.len().min(64));
+    for token in tokens {
+        *counts.entry(token.as_str()).or_insert(0) += 1;
+    }
+    counts
+}
+
 thread_local! {
     /// Per-thread reusable dense scoring buffer for BM25.
     ///
@@ -338,6 +409,67 @@ mod tests {
         let results = index.top_k(&["rust".to_string()], 5, Some(&[2]));
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].0, 2);
+    }
+
+    /// Everything scores depend on, by term: IDF and postings.
+    type Contents<'a> = std::collections::BTreeMap<&'a str, (f64, Vec<(u32, u32)>)>;
+
+    fn contents(index: &Bm25Index) -> Contents<'_> {
+        index
+            .vocab
+            .iter()
+            .map(|(term, &id)| {
+                let list = &index.postings[id as usize];
+                let list = list.iter().map(|p| (p.doc, p.tf)).collect();
+                (term.as_str(), (index.idf[id as usize], list))
+            })
+            .filter(|(_, (_, list)): &(_, (_, Vec<_>))| !list.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn compact_and_extend_equals_a_rebuild() {
+        let doc = |text: &str| text.split(' ').map(String::from).collect::<Vec<_>>();
+        let docs = [
+            doc("a b c a"),
+            doc("b only_here"),
+            doc("c d d"),
+            doc("a d e"),
+            doc("e"),
+        ];
+        let cases: [(&[usize], &[&str]); 7] = [
+            (&[0, 1, 2, 3, 4], &[]),
+            (&[0, 1, 2, 3, 4], &["a new_term new_term"]),
+            (&[0, 2, 3, 4], &["b b x", "c"]),
+            (&[1, 2, 3], &["a"]),
+            (&[4], &[]),
+            (&[], &["a z"]),
+            (&[], &[]),
+        ];
+        for (keep, added) in cases {
+            let added: Vec<_> = added.iter().map(|text| doc(text)).collect();
+            let mut updated = Bm25Index::new(&docs);
+            updated.compact_and_extend(keep, &added);
+            // A second update must work on the result of the first.
+            let all: Vec<usize> = (0..updated.num_docs).collect();
+            updated.compact_and_extend(&all, &[doc("a last")]);
+
+            let mut expected: Vec<_> = keep.iter().map(|&i| docs[i].clone()).collect();
+            expected.extend(added);
+            expected.push(doc("a last"));
+            let rebuilt = Bm25Index::new(&expected);
+
+            assert_eq!(contents(&updated), contents(&rebuilt), "keep {keep:?}");
+            assert_eq!(updated.doc_lengths, rebuilt.doc_lengths);
+            assert_eq!(updated.avg_dl, rebuilt.avg_dl);
+            for query in ["a", "b", "d", "only_here", "new_term", "last"] {
+                let query = [query.to_string()];
+                assert_eq!(
+                    updated.get_scores(&query, None),
+                    rebuilt.get_scores(&query, None)
+                );
+            }
+        }
     }
 
     #[test]

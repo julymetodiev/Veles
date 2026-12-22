@@ -206,9 +206,8 @@ impl VelesIndex {
     ///
     /// Files whose (size, mtime) fingerprint matches the manifest keep their
     /// chunks and embeddings untouched. Modified/added files are re-chunked
-    /// and re-embedded. Removed files are dropped. BM25 and dense indexes are
-    /// rebuilt from the union of kept + new chunks (cheap relative to
-    /// re-embedding the whole corpus).
+    /// and re-embedded. Removed files are dropped. The BM25 and dense indexes
+    /// are updated in place.
     pub fn update_from_path(&mut self, repo_root: &Path) -> Result<UpdateReport> {
         let root = repo_root.canonicalize()?;
         if !root.is_dir() {
@@ -331,15 +330,6 @@ impl VelesIndex {
             }
         }
 
-        // Keep the symbols belonging to unchanged files; the rest get
-        // re-extracted in lock-step with re-chunking.
-        let kept_symbols: Vec<Symbol> = self
-            .symbols
-            .iter()
-            .filter(|s| unchanged_set.contains(s.file_path.as_str()))
-            .cloned()
-            .collect();
-
         // Chunk + extract symbols for modified + added files. We pair both
         // in one pass to amortise the file read.
         let mut to_chunk: Vec<String> = Vec::with_capacity(modified.len() + added.len());
@@ -400,13 +390,16 @@ impl VelesIndex {
         let new_chunks_count = new_chunks.len();
         self.chunks.extend(new_chunks);
 
-        // Symbols are rebuilt from `kept_symbols + new_symbols` — the
-        // filter-cloned `kept_symbols` is already what we want.
-        let mut all_symbols = kept_symbols;
-        all_symbols.extend(new_symbols);
+        self.symbols
+            .retain(|s| unchanged_set.contains(s.file_path.as_str()));
+        self.symbols.extend(new_symbols);
 
-        // Rebuild BM25 + mappings from the now-current chunks vec.
-        let bm25_index = build_bm25(&self.chunks);
+        // Update BM25 in place too: rebuilding it takes seconds on large
+        // repos. The mappings are cheap to rebuild.
+        self.bm25_index.compact_and_extend(
+            &keep_indices,
+            &tokenize_chunks(&self.chunks[keep_indices.len()..]),
+        );
         let (file_mapping, language_mapping) = build_mappings(&self.chunks);
 
         // Build a fresh manifest.
@@ -467,10 +460,8 @@ impl VelesIndex {
             total_chunks: self.chunks.len(),
         };
 
-        self.bm25_index = bm25_index;
         self.file_mapping = file_mapping;
         self.language_mapping = language_mapping;
-        self.symbols = all_symbols;
         self.manifest = Some(new_manifest);
 
         Ok(report)
@@ -686,7 +677,7 @@ fn collect_chunks_and_symbols(
 
 /// Build BM25 and dense indexes from chunks.
 fn build_indexes(model: &Model, chunks: &[Chunk]) -> (Bm25Index, DenseIndex) {
-    let bm25_index = build_bm25(chunks);
+    let bm25_index = Bm25Index::new(&tokenize_chunks(chunks));
 
     // Build dense index. Embedding is single-call (`model.encode` batches
     // internally on a thread pool), so we feed it `&str` to avoid cloning.
@@ -697,13 +688,13 @@ fn build_indexes(model: &Model, chunks: &[Chunk]) -> (Bm25Index, DenseIndex) {
     (bm25_index, dense_index)
 }
 
-/// Tokenize chunks (with path enrichment) and build a BM25 index.
+/// Tokenize chunks for BM25, with the tokens of their path added.
 ///
 /// Path tokens are computed **once per distinct file** and reused for
 /// every chunk of that file (§2.4 of the perf plan). A file with 50
 /// chunks used to pay 50× the path-split work — now it's a single
 /// tokenisation plus an extend per chunk.
-fn build_bm25(chunks: &[Chunk]) -> Bm25Index {
+fn tokenize_chunks(chunks: &[Chunk]) -> Vec<Vec<String>> {
     // Pre-compute path tokens per unique file path. Small map relative
     // to chunk count (typically file_count ≈ chunks / 5). Done serially
     // — the work is microseconds per file even on huge repos.
@@ -718,7 +709,7 @@ fn build_bm25(chunks: &[Chunk]) -> Bm25Index {
             });
     }
 
-    let tokenized: Vec<Vec<String>> = chunks
+    chunks
         .par_iter()
         .map(|chunk| {
             let path_tokens = path_tokens_by_file
@@ -729,8 +720,7 @@ fn build_bm25(chunks: &[Chunk]) -> Bm25Index {
             tokens.extend(path_tokens.iter().cloned());
             tokens
         })
-        .collect();
-    Bm25Index::new(&tokenized)
+        .collect()
 }
 
 /// Build a fresh `Manifest` describing a freshly-built index over `repo_root`.
@@ -812,6 +802,48 @@ fn build_mappings(chunks: &[Chunk]) -> (HashMap<String, Vec<usize>>, HashMap<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_gives_the_same_results_as_a_fresh_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        write("a.rs", "fn alpha() { shared(); }\n");
+        // Longer than d.rs: equal scores are ranked by chunk order, which
+        // differs after an update.
+        write("b.rs", "fn beta() { shared(); one(); two(); three(); }\n");
+        write("c.rs", "fn gamma() {}\n");
+        let model = model::load_model(None).unwrap();
+        let build = || VelesIndex::from_path(dir.path(), Some(model.clone()), None, false).unwrap();
+        let mut updated = build();
+
+        write("a.rs", "fn alpha_renamed() { shared(); other_call(); }\n");
+        write("d.rs", "fn delta() { shared(); }\n");
+        std::fs::remove_file(dir.path().join("c.rs")).unwrap();
+        updated.update_from_path(dir.path()).unwrap();
+        let fresh = build();
+
+        let symbols = |index: &VelesIndex| {
+            let mut names: Vec<_> = index.symbols().iter().map(|s| s.name.clone()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(symbols(&updated), ["alpha_renamed", "beta", "delta"]);
+        assert_eq!(symbols(&updated), symbols(&fresh));
+        for mode in [SearchMode::Bm25, SearchMode::Semantic, SearchMode::Hybrid] {
+            for query in ["shared", "alpha", "gamma", "other_call", "delta"] {
+                let search = |index: &VelesIndex| {
+                    let mut hits: Vec<_> = index
+                        .search(query, 10, mode, None, None, None)
+                        .into_iter()
+                        .map(|r| (r.chunk.file_path, format!("{:.6}", r.score)))
+                        .collect();
+                    hits.sort();
+                    hits
+                };
+                assert_eq!(search(&updated), search(&fresh), "{query} {mode:?}");
+            }
+        }
+    }
 
     #[test]
     fn manifest_names_the_model_and_load_rejects_another() {
